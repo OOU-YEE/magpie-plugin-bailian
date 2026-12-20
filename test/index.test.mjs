@@ -609,6 +609,69 @@ test('browser OAuth sign-in follows Magpie cancellation and closes its callback 
   assert.match(result.error, /cancelled/i)
 })
 
+test('OAuth token exchange failures expose the HTTP status and OAuth error code safely', async () => {
+  const oauth = makeOAuthFetch({ tokenStatus: 400 })
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(oauth.fetchImpl, { oauthPorts: [0], loginTimeoutMs: 5_000 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY })
+  const authorizeUrl = new URL(flow.url)
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+
+  const callbackResponse = await fetch(
+    redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state),
+  )
+  assert.equal(callbackResponse.status, 400)
+  const html = await callbackResponse.text()
+  assert.match(html, /HTTP 400/)
+  assert.match(html, /invalid_grant/)
+  assert.match(html, /expired/)
+
+  const result = await flow.callback()
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /HTTP 400/)
+  assert.match(result.error, /invalid_grant/)
+  assert.equal(result.error.includes(API_KEY), false)
+  assert.equal(result.error.includes(OAUTH_ACCESS), false)
+  assert.equal(result.error.includes(OAUTH_REFRESH), false)
+})
+
+test('BSS failures expose the Alibaba Cloud error code without leaking credentials', async () => {
+  const denied = await _internal.authorize(
+    { apiKey: API_KEY, accessKeyId: AK, accessKeySecret: SECRET },
+    {},
+    deps(async (url) => {
+      const parsed = new URL(String(url))
+      if (parsed.pathname.endsWith('/models')) return jsonResponse(modelsBody)
+      if (parsed.searchParams.get('Action') === 'QueryAccountBalance') return jsonResponse(balanceBody)
+      return jsonResponse({ Code: 'Forbidden.RAM', Message: 'denied ' + SECRET, Success: false }, 403)
+    }),
+    { billing: true },
+  )
+  assert.equal(denied.type, 'failed')
+  assert.match(denied.error, /Forbidden\.RAM/)
+  assert.match(denied.error, /HTTP 403/)
+  assert.equal(denied.error.includes(SECRET), false)
+  assert.equal(denied.error.includes(API_KEY), false)
+
+  const expired = await _internal.authorize(
+    { apiKey: API_KEY, accessKeyId: AK, accessKeySecret: SECRET },
+    {},
+    deps(async (url) => {
+      const parsed = new URL(String(url))
+      if (parsed.pathname.endsWith('/models')) return jsonResponse(modelsBody)
+      return jsonResponse({ Code: 'InvalidSecurityToken.Expired', Message: 'expired', Success: false }, 401)
+    }),
+    { billing: true },
+  )
+  assert.equal(expired.type, 'failed')
+  assert.match(expired.error, /InvalidSecurityToken\.Expired/)
+  assert.match(expired.error, /HTTP 401/)
+  assert.equal(expired.error.includes(SECRET), false)
+})
+
 test('OAuth usage exchanges a temporary STS token, reuses it, and builds the balance card', async () => {
   const oauth = makeOAuthFetch()
   let now = FIXED_NOW

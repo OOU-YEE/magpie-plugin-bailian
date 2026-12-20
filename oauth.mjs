@@ -330,22 +330,31 @@ export const exchangeOAuthForSts = async ({
   return { accessKeyId, accessKeySecret, securityToken, expiration }
 }
 
-const htmlPage = (ok) => {
+const escapeHtml = (value) =>
+  String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+
+const htmlPage = (ok, detail = '') => {
   const title = ok ? 'Authorization successful' : 'Authorization failed'
   const message = ok
     ? 'You can close this window and return to Magpie.'
     : 'Return to Magpie and start the sign-in again.'
-  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font-family:system-ui,sans-serif;max-width:38rem;margin:12vh auto;padding:0 1.5rem;line-height:1.6"><h1>${title}</h1><p>${message}</p><p>${ok ? '授权成功，可以关闭此窗口并返回 Magpie。' : '授权未完成，请返回 Magpie 重新登录。'}</p></body></html>`
+  const detailHtml = detail ? `<p style="padding:0.75rem 1rem;border-left:3px solid #b42318;background:#fef3f2">${escapeHtml(detail)}</p>` : ''
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font-family:system-ui,sans-serif;max-width:38rem;margin:12vh auto;padding:0 1.5rem;line-height:1.6"><h1>${title}</h1><p>${message}</p>${detailHtml}<p>${ok ? '授权成功，可以关闭此窗口并返回 Magpie。' : '授权未完成，请返回 Magpie 重新登录。'}</p></body></html>`
 }
 
-const sendPage = (response, status, ok) => {
+const sendPage = (response, status, ok, detail = '') => {
   if (!response || response.writableEnded) return
   response.writeHead(status, {
     'cache-control': 'no-store',
     'content-type': 'text/html; charset=utf-8',
     connection: 'close',
   })
-  response.end(htmlPage(ok))
+  response.end(htmlPage(ok, detail))
 }
 
 const listen = (server, port) =>
@@ -422,23 +431,30 @@ export const startOAuthCallback = async ({
       return
     }
     if (url.searchParams.get('state') !== expectedState) {
-      sendPage(response, 400, false)
+      const detail =
+        'The OAuth state did not match this sign-in session. Start sign-in again from Magpie. · OAuth state 与本次登录不匹配，请从 Magpie 重新发起登录。'
+      sendPage(response, 400, false, detail)
       return
     }
     if (url.searchParams.has('error')) {
-      sendPage(response, 400, false)
+      const oauthCode = bounded(url.searchParams.get('error'))
+      const oauthDescription = bounded(url.searchParams.get('error_description'))
+      const detail = [`Alibaba Cloud OAuth error: ${oauthCode || 'unknown'}`, oauthDescription].filter(Boolean).join(' · ')
+      sendPage(response, 400, false, detail)
       finish({
         type: 'failed',
-        error: 'Alibaba Cloud OAuth authorization was denied or failed. Start sign-in again. · 阿里云 OAuth 授权被拒绝或失败，请重新登录。',
+        error: `${detail}. Start sign-in again. · 阿里云 OAuth 授权未完成，请重新登录。`,
       })
       return
     }
     const code = text(url.searchParams.get('code'))
     if (!code || !redirectUri) {
-      sendPage(response, 400, false)
+      const detail =
+        'Alibaba Cloud did not return an authorization code. Start sign-in again from Magpie. · 阿里云未返回授权码，请从 Magpie 重新发起登录。'
+      sendPage(response, 400, false, detail)
       finish({
         type: 'failed',
-        error: 'Alibaba Cloud OAuth returned no authorization code. Start sign-in again. · 阿里云 OAuth 未返回授权码，请重新登录。',
+        error: detail,
       })
       return
     }
@@ -457,7 +473,7 @@ export const startOAuthCallback = async ({
     }
     if (settled) return
     const ok = Boolean(outcome && outcome.type === 'success')
-    sendPage(response, ok ? 200 : 400, ok)
+    sendPage(response, ok ? 200 : 400, ok, ok ? '' : bounded(outcome && outcome.error))
     finish(outcome)
   }
 

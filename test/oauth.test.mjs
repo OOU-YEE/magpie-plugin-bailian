@@ -169,6 +169,7 @@ test('local OAuth callback rejects a wrong state and completes only the matching
   })
   const wrong = await fetch(callback.redirectUri + '?code=bad&state=wrong')
   assert.equal(wrong.status, 400)
+  assert.match(await wrong.text(), /OAuth state did not match/)
 
   const good = await fetch(callback.redirectUri + '?code=right-code&state=expected-state')
   assert.equal(good.status, 200)
@@ -192,6 +193,49 @@ test('local OAuth callback closes when the sign-in is cancelled', async () => {
   const result = await callback.result
   assert.equal(result.type, 'failed')
   assert.match(result.error, /cancelled/i)
+})
+
+test('local OAuth callback reports an Alibaba Cloud error without rendering untrusted HTML', async () => {
+  let completed = false
+  const callback = await startOAuthCallback({
+    state: 'expected-state',
+    ports: [0],
+    timeoutMs: 5_000,
+    complete: async () => {
+      completed = true
+      return { type: 'success' }
+    },
+  })
+  const response = await fetch(
+    callback.redirectUri +
+      '?error=unauthorized_client&error_description=%3Cscript%3Ealert(1)%3C%2Fscript%3E&state=expected-state',
+  )
+  assert.equal(response.status, 400)
+  const html = await response.text()
+  assert.match(html, /unauthorized_client/)
+  assert.equal(html.includes('<script>'), false)
+  assert.equal(completed, false)
+  const result = await callback.result
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /unauthorized_client/)
+})
+
+test('local OAuth callback displays a sanitized completion failure', async () => {
+  const callback = await startOAuthCallback({
+    state: 'expected-state',
+    ports: [0],
+    timeoutMs: 5_000,
+    complete: async () => ({
+      type: 'failed',
+      error: 'BSS permission denied <b>detail</b>',
+    }),
+  })
+  const response = await fetch(callback.redirectUri + '?code=code&state=expected-state')
+  assert.equal(response.status, 400)
+  const html = await response.text()
+  assert.match(html, /BSS permission denied/)
+  assert.equal(html.includes('<b>detail</b>'), false)
+  assert.match((await callback.result).error, /BSS permission denied/)
 })
 
 test('local OAuth callback rejects concurrent completion requests', async () => {

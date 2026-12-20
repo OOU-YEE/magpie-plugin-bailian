@@ -191,6 +191,7 @@ magpie quota bailian-billing
 - 插件使用 OAuth access token 换取 STS；STS 在内存中缓存至到期前 60 秒，不写入磁盘。
 - OAuth refresh token 在到期前 120 秒由 Magpie 触发轮换；服务端返回新的 refresh token 时，以新值替换旧值。
 - RAM 权限不足时会明确提示缺少 `bss:DescribeAcccount` 或 `bss:DescribeCoupons`。
+- 登录失败时，浏览器回调页与 Magpie 提示会附带服务端返回的 HTTP 状态码和错误码（如 `invalid_grant`、`unauthorized_client`、`Forbidden.RAM`），用于区分 OAuth 应用授权、凭据和 BSS 权限问题。
 - 余额查询失败时卡片显示错误；仅有代金券查询失败时，会回退为“可用额度”“现金余额”“有效代金券”三行，并在第三行标出读取失败。
 - 错误信息会移除 API Key、AccessKey、Secret、签名等敏感字段并限制长度。
 

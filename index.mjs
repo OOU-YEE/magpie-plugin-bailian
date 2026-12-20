@@ -36,7 +36,7 @@ const SOURCE = `magpie-plugin-bailian/${pkg.version}`
 const TIMEOUT_MS = 20_000
 const CACHE_TTL_MS = 60_000
 const RETRY_DELAY_MS = 250
-const MAX_ERROR = 300
+const MAX_ERROR = 400
 const OAUTH_REFRESH_LEAD_MS = 120_000
 const OAUTH_STS_EARLY_MS = 60_000
 
@@ -141,13 +141,35 @@ const MSG_API_INVALID =
 const msgServer = (status) =>
   `Alibaba Cloud BSS returned HTTP ${status || '5xx'}. Try again later. · 阿里云 BSS 返回 HTTP ${status || '5xx'}，请稍后重试。`
 
+const errorDetail = (parts) => {
+  const clean = parts.map((part) => text(part)).filter(Boolean)
+  return clean.length ? ` (${clean.join(' · ')})` : ''
+}
+
+const bssErrorDetail = (error) =>
+  errorDetail([
+    error.httpStatus ? `HTTP ${error.httpStatus}` : '',
+    error.bssCode || error.code,
+    error.kind === 'bss' || error.kind === 'invalid' ? error.message : '',
+  ])
+
+const oauthErrorDetail = (error) =>
+  errorDetail([
+    error.httpStatus ? `HTTP ${error.httpStatus}` : '',
+    error.oauthCode,
+    error.kind === 'network' ? '' : error.description,
+  ])
+
+const modelsErrorDetail = (error) =>
+  errorDetail([error.status ? `HTTP ${error.status}` : '', error.code])
+
 const describeBssError = (error, secrets = []) => {
   if (error instanceof BssError) {
-    if (error.kind === 'auth') return boundedError(MSG_AUTH, secrets)
-    if (error.kind === 'permission') return boundedError(MSG_PERMISSION, secrets)
-    if (error.kind === 'network') return boundedError(MSG_NETWORK, secrets)
-    if (error.kind === 'server') return boundedError(msgServer(error.httpStatus), secrets)
-    if (error.kind === 'invalid') return boundedError(MSG_INVALID, secrets)
+    if (error.kind === 'auth') return boundedError(MSG_AUTH + bssErrorDetail(error), secrets)
+    if (error.kind === 'permission') return boundedError(MSG_PERMISSION + bssErrorDetail(error), secrets)
+    if (error.kind === 'network') return boundedError(MSG_NETWORK + bssErrorDetail(error), secrets)
+    if (error.kind === 'server') return boundedError(msgServer(error.httpStatus) + bssErrorDetail(error), secrets)
+    if (error.kind === 'invalid') return boundedError(MSG_INVALID + bssErrorDetail(error), secrets)
     const code = error.bssCode || error.code
     const detail = code ? ` (${code}) ${error.message || ''}` : error.message || ''
     return boundedError(`Alibaba Cloud BSS error:${detail}`, secrets)
@@ -157,31 +179,35 @@ const describeBssError = (error, secrets = []) => {
 
 const describeOAuthError = (error, secrets = [], stage = 'login') => {
   if (error instanceof OAuthError) {
-    if (error.kind === 'auth') return boundedError(stage === 'refresh' ? MSG_OAUTH_REFRESH : MSG_OAUTH_LOGIN, secrets)
-    if (error.kind === 'permission') return boundedError(MSG_OAUTH_APP, secrets)
-    if (error.kind === 'network') return boundedError(MSG_OAUTH_NETWORK, secrets)
+    if (error.kind === 'auth') {
+      return boundedError((stage === 'refresh' ? MSG_OAUTH_REFRESH : MSG_OAUTH_LOGIN) + oauthErrorDetail(error), secrets)
+    }
+    if (error.kind === 'permission') return boundedError(MSG_OAUTH_APP + oauthErrorDetail(error), secrets)
+    if (error.kind === 'network') return boundedError(MSG_OAUTH_NETWORK + oauthErrorDetail(error), secrets)
     if (error.kind === 'server') {
       return boundedError(
-        `Alibaba Cloud OAuth returned HTTP ${error.httpStatus || '5xx'}. Try again later. · 阿里云 OAuth 返回 HTTP ${error.httpStatus || '5xx'}，请稍后重试。`,
+        `Alibaba Cloud OAuth returned HTTP ${error.httpStatus || '5xx'}. Try again later. · 阿里云 OAuth 返回 HTTP ${error.httpStatus || '5xx'}，请稍后重试。` +
+          oauthErrorDetail(error),
         secrets,
       )
     }
     if (error.kind === 'local' && error.message) return boundedError(error.message, secrets)
-    if (error.kind === 'invalid') return boundedError(MSG_OAUTH_INVALID, secrets)
+    if (error.kind === 'invalid') return boundedError(MSG_OAUTH_INVALID + oauthErrorDetail(error), secrets)
   }
   return boundedError(error && error.message ? error.message : MSG_OAUTH_INVALID, secrets)
 }
 
 const describeModelsError = (error, secrets = []) => {
   if (error instanceof BailianModelsError) {
-    if (error.kind === 'auth') return boundedError(MSG_API_AUTH, secrets)
-    if (error.kind === 'permission') return boundedError(MSG_API_PERMISSION, secrets)
-    if (error.kind === 'network') return boundedError(MSG_API_NETWORK, secrets)
-    if (error.kind === 'invalid') return boundedError(MSG_API_INVALID, secrets)
+    if (error.kind === 'auth') return boundedError(MSG_API_AUTH + modelsErrorDetail(error), secrets)
+    if (error.kind === 'permission') return boundedError(MSG_API_PERMISSION + modelsErrorDetail(error), secrets)
+    if (error.kind === 'network') return boundedError(MSG_API_NETWORK + modelsErrorDetail(error), secrets)
+    if (error.kind === 'invalid') return boundedError(MSG_API_INVALID + modelsErrorDetail(error), secrets)
     if (error.kind === 'server' || error.kind === 'http') {
       const status = error.status || 'HTTP'
       return boundedError(
-        `Bailian /models returned HTTP ${status}. Try again later. · 百炼 /models 返回 HTTP ${status}，请稍后重试。`,
+        `Bailian /models returned HTTP ${status}. Try again later. · 百炼 /models 返回 HTTP ${status}，请稍后重试。` +
+          modelsErrorDetail(error),
         secrets,
       )
     }
