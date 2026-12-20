@@ -76,7 +76,13 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 
 ## 安装
 
-直接从 GitHub 安装：
+从 npm 安装：
+
+```powershell
+magpie plugin add npm:magpie-plugin-bailian
+```
+
+也可以直接从 GitHub 安装：
 
 ```powershell
 magpie plugin add github:OOU-YEE/magpie-plugin-bailian
