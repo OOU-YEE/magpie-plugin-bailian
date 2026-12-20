@@ -177,7 +177,7 @@ magpie quota bailian-billing
 
 - `magpie providers` 中应出现 `bailian-billing` / `Bailian Complete`。
 - `magpie models` 中应出现动态同步的百炼对话模型，例如 `bailian-billing/qwen-plus`。
-- `magpie quota bailian-billing --json` 中应包含 `kind: "balance"`、可用额度与有效代金券合计的顶层 `balance`，以及空的 `windows`（仅模型登录和代金券读取失败除外）。
+- `magpie quota bailian-billing --json` 中应包含可用额度与有效代金券合计的顶层 `balance`，以及空的 `windows`（仅模型登录和代金券读取失败除外）。插件通过阿里云账号登录提供用量，Magpie 当前会把外层 `kind` 归为 `subscription`；余额历史按非空 `balance`、空 `windows` 且无 `balanceParts` 判定。
 - 用量页连续读取两次后，余额卡片应显示 “Balance over time” 曲线。
 - 可以在 Agent 中选用 `bailian-billing/<model-id>`，或运行 `magpie provider test bailian-billing <model-id>` 检查推理链路。
 
