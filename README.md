@@ -4,7 +4,7 @@
 
 - **对话模型**：用百炼 API Key 从 `/models` 自动获取可用模型，并过滤 embedding、rerank、TTS、ASR、图像和视频生成等非对话模型。
 - **模型推理**：把百炼 OpenAI-compatible 端点注册为 Magpie provider，由 Magpie 直接转发对话请求，不需要本地网关。
-- **余额卡片**：推荐通过阿里云浏览器 OAuth 换取临时 STS 凭据，再调用 BSS OpenAPI；也兼容只读 RAM AccessKey。主指标为可用额度与有效代金券的合计，并显示余额历史曲线。
+- **余额卡片**：推荐通过阿里云浏览器 OAuth 换取临时 STS 凭据，再调用 BSS OpenAPI；也兼容只读 RAM AccessKey。主指标为可用额度与有效代金券的合计；有有效代金券时按每张券分别显示剩余额度进度条和到期提示。
 
 插件注册的 provider ID 为 `bailian-billing`，显示名为 `Bailian Complete`。插件不会覆盖或修改用户已有的自定义 `bailian` provider。
 
@@ -131,12 +131,20 @@ magpie plugin login bailian-billing
 ¥1,498.18
 ```
 
-Magpie 只把单个顶层金额识别为一条余额历史，因此成功读取后返回空的 `windows`，让用量页显示 “Balance over time” 曲线。至少读取两次后，曲线会记录这个合计值的变化。当前卡片不展开单张代金券或最近到期批次。
+有有效代金券时，插件会在 `windows` 中为每张有效代金券返回一个独立的 `代金券` 窗口，不再合并：
+
+- 每张券的剩余额度 / 面额
+- 剩余百分比
+- 每张券的剩余金额、到期时间和倒计时
+
+例如有两张有效代金券，面额分别为 `¥300.00`、`¥80.00`，剩余分别为 `¥200.00`、`¥63.68`，则会显示两条进度条：一条是 `200 / 300 元 · 剩余 66.7%`，另一条是 `63.68 / 80 元 · 剩余 79.6%`，并各自显示到期提示。面额取 `NominalValue`，缺失时以当前余额代替。
+
+顶层 `balance` 仍保留可用额度与所有有效代金券的合计。没有有效代金券时 `windows` 为空，用量页仍可显示 “Balance over time” 曲线；有代金券窗口时，Magpie 不再绘制该余额历史曲线，因为 Magpie 只在 `balance` 非空且 `windows` 为空时记录余额历史。
 
 注意：
 
-- 余额没有统一的“总额”和“已用百分比”，因此 Magpie 对纯余额卡片不绘制进度条，仅绘制余额历史曲线。
-- `QueryCashCoupons` 返回的是整条阿里云账号的代金券，可能包含不适用于百炼的券。
+- 可用额度本身没有统一的“总额”和“已用百分比”，因此只有有效代金券会绘制进度条；没有有效代金券的纯余额卡片不绘制进度条，仅显示余额历史曲线。
+- `QueryCashCoupons` 返回的是整条阿里云账号的代金券，可能包含不适用于百炼的券；每个代金券窗口对应接口返回的一张有效券。
 - 主指标中的“可用额度”仍使用阿里云返回的官方 `AvailableAmount`，插件只在其上加上有效代金券；它不是阿里云官方的“可用余额”字段。
 - 仅模型登录不会显示余额；用量卡片会提示重新登录并使用浏览器授权或只读 RAM AccessKey。
 
@@ -183,8 +191,8 @@ magpie quota bailian-billing
 
 - `magpie providers` 中应出现 `bailian-billing` / `Bailian Complete`。
 - `magpie models` 中应出现动态同步的百炼对话模型，例如 `bailian-billing/qwen-plus`。
-- `magpie quota bailian-billing --json` 中应包含可用额度与有效代金券合计的顶层 `balance`，以及空的 `windows`（仅模型登录和代金券读取失败除外）。插件通过阿里云账号登录提供用量，Magpie 当前会把外层 `kind` 归为 `subscription`；余额历史按非空 `balance`、空 `windows` 且无 `balanceParts` 判定。
-- 用量页连续读取两次后，余额卡片应显示 “Balance over time” 曲线。
+- `magpie quota bailian-billing --json` 中应包含可用额度与有效代金券合计的顶层 `balance`；有有效代金券时 `windows` 中每张有效券各有一个 `代金券` 窗口（含 `used`、`amount`、`limit`、`unit`，有到期时间的券还带 `runsOutAt`、`runsOut`）；无有效代金券时 `windows` 为空。插件通过阿里云账号登录提供用量，Magpie 当前会把外层 `kind` 归为 `subscription`。
+- 没有有效代金券时，用量页连续读取两次后，余额卡片应显示 “Balance over time” 曲线；有有效代金券时，应逐张显示代金券进度条和到期提示。
 - 可以在 Agent 中选用 `bailian-billing/<model-id>`，或运行 `magpie provider test bailian-billing <model-id>` 检查推理链路。
 
 ## 刷新、缓存与错误处理

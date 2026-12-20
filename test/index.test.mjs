@@ -30,12 +30,14 @@ const couponsBody = {
     CashCoupon: [
       {
         Balance: '200.00',
+        NominalValue: '300.00',
         Status: 'Available',
         EffectiveTime: '2026-12-01T00:00:00Z',
         ExpiryTime: '2026-12-31T23:59:59Z',
       },
       {
         Balance: '63.68',
+        NominalValue: '80.00',
         Status: 'Available',
         EffectiveTime: '2026-12-01T00:00:00Z',
         ExpiryTime: '2026-12-25T00:00:00Z',
@@ -109,18 +111,20 @@ test('maskAccessKeyId and scrub never expose an AccessKey, Secret, or API Key', 
   assert.match(scrubbed, /\[redacted\]/)
 })
 
-test('buildUsage returns one combined balance so Magpie can draw the balance history', () => {
+test('buildUsage returns a combined balance and one window per valid coupon', () => {
   const usage = _internal.buildUsage({
     balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
     coupons: [
       {
         amount: 200,
+        nominal: 300,
         status: 'Available',
         effective: FIXED_NOW - 1,
         expiry: Date.parse('2026-12-31T23:59:59Z'),
       },
       {
         amount: 63.68,
+        nominal: 80,
         status: 'Available',
         effective: FIXED_NOW - 1,
         expiry: Date.parse('2026-12-25T00:00:00Z'),
@@ -133,7 +137,28 @@ test('buildUsage returns one combined balance so Magpie can draw the balance his
   assert.equal(usage.user, 'LTAI****1234')
   assert.equal(usage.signIn, 'kept')
   assert.equal(usage.kind, 'balance')
-  assert.deepEqual(usage.windows, [])
+  assert.deepEqual(usage.windows, [
+    {
+      name: '代金券',
+      used: 33.33,
+      amount: 100,
+      limit: 300,
+      unit: '元',
+      aside: true,
+      runsOutAt: '2026-12-31T23:59:59.000Z',
+      runsOut: 200,
+    },
+    {
+      name: '代金券',
+      used: 20.4,
+      amount: 16.32,
+      limit: 80,
+      unit: '元',
+      aside: true,
+      runsOutAt: '2026-12-25T00:00:00.000Z',
+      runsOut: 63.68,
+    },
+  ])
   assert.equal(usage.balance, '¥1,498.18')
 })
 
@@ -145,6 +170,25 @@ test('buildUsage uses available amount when there are no valid coupons', () => {
   })
   assert.equal(usage.balance, '¥1,234.50')
   assert.deepEqual(usage.windows, [])
+})
+
+test('buildUsage falls back to the coupon balance when its nominal value is missing', () => {
+  const usage = _internal.buildUsage({
+    balance: { available: 10, cash: 10, currency: 'CNY' },
+    coupons: [
+      {
+        amount: 5,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+      },
+    ],
+    now: FIXED_NOW,
+  })
+  assert.equal(usage.windows.length, 1)
+  assert.equal(usage.windows[0].limit, 5)
+  assert.equal(usage.windows[0].amount, 0)
+  assert.equal(usage.windows[0].used, 0)
 })
 
 test('buildUsage falls back to aside rows when coupon lookup fails', () => {
@@ -408,7 +452,13 @@ test('usage uses full RAM credentials and masks the AccessKey ID', async () => {
     metadata: { mode: 'full', accessKeyId: AK, accessKeySecret: SECRET },
   }))
   assert.equal(result.kind, 'balance')
-  assert.deepEqual(result.windows, [])
+  assert.equal(result.windows.length, 2)
+  assert.equal(result.windows[0].name, '代金券')
+  assert.equal(result.windows[0].limit, 300)
+  assert.equal(result.windows[0].amount, 100)
+  assert.equal(result.windows[0].unit, '元')
+  assert.equal(result.windows[1].limit, 80)
+  assert.equal(result.windows[1].amount, 16.32)
   assert.equal(result.balance, '¥1,498.18')
   assert.equal(result.user, 'LTAI****1234')
   assert.equal(result.signIn, 'kept')
@@ -437,7 +487,8 @@ test('model-only and legacy usage records choose the right credential mode', asy
     metadata: { accessKeyId: AK, endpoint: 'https://business.aliyuncs.com/' },
   }))
   assert.equal(result.kind, 'balance')
-  assert.deepEqual(result.windows, [])
+  assert.equal(result.windows.length, 2)
+  assert.equal(result.windows[0].name, '代金券')
   assert.equal(result.balance, '¥1,498.18')
   assert.equal(legacy.calls.length, 2)
 })
@@ -452,7 +503,8 @@ test('usage caches successful reads for 60 seconds and separates credentials', a
   })
   const first = await usage(getAuth)
   assert.equal(first.kind, 'balance')
-  assert.deepEqual(first.windows, [])
+  assert.equal(first.windows.length, 2)
+  assert.equal(first.windows[0].name, '代金券')
   assert.equal(calls.length, 2)
   now += 30_000
   const cached = await usage(getAuth)

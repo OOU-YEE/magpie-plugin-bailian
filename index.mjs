@@ -288,12 +288,34 @@ export const buildUsage = ({
     const summary = coupons ? summarizeCoupons(coupons, now) : null
     const total = base ? base.balance + (summary ? summary.total : 0) : null
     main = total === null ? null : formatMoney(total, currency)
+    if (summary && summary.active.length) {
+      for (const coupon of summary.active) {
+        const amount = Number(coupon.amount) > 0 ? Number(coupon.amount) : 0
+        const face = Number(coupon.nominal)
+        const limit = round2(Number.isFinite(face) && face > amount ? face : amount)
+        const remaining = Math.min(amount, limit)
+        const usedAmount = round2(Math.max(0, limit - remaining))
+        const window = {
+          name: '代金券',
+          used: limit > 0 ? round2((usedAmount / limit) * 100) : 0,
+          amount: usedAmount,
+          limit,
+          unit: currency === 'CNY' || currency === 'RMB' ? '元' : formatMoney(0, currency).unit,
+          aside: true,
+        }
+        if (Number.isFinite(coupon.expiry)) {
+          window.runsOutAt = new Date(coupon.expiry).toISOString()
+          window.runsOut = round2(amount)
+        }
+        windows.push(window)
+      }
+    }
   }
 
   const out = {
     kind: 'balance',
     plan: 'Alibaba Cloud · Pay-As-You-Go',
-    windows: couponError ? windows : [],
+    windows,
     signIn: 'kept',
   }
   if (!couponError && main) out.balance = main.text
