@@ -208,9 +208,62 @@ test('OAuth STS exchange accepts numeric expiration and names missing credential
       assert.equal(error.stage, 'exchange')
       assert.match(error.message, /accessKeySecret/)
       assert.match(error.message, /expiration/)
+      assert.match(error.message, /keys: accessKeyId, securityToken/)
       return true
     },
   )
+})
+
+test('OAuth STS exchange accepts PascalCase and snake_case response fields', async () => {
+  const pascal = await exchangeOAuthForSts({
+    accessToken: 'oauth-access',
+    fetchImpl: async () =>
+      jsonResponse({
+        RequestId: 'request-1',
+        AccessKeyId: 'STS.KEY',
+        AccessKeySecret: 'sts-secret',
+        SecurityToken: 'sts-token',
+        Expiration: '2026-12-20T13:00:00Z',
+      }),
+  })
+  assert.deepEqual(pascal, {
+    accessKeyId: 'STS.KEY',
+    accessKeySecret: 'sts-secret',
+    securityToken: 'sts-token',
+    expiration: Date.parse('2026-12-20T13:00:00Z'),
+  })
+
+  const snake = await exchangeOAuthForSts({
+    accessToken: 'oauth-access',
+    fetchImpl: async () =>
+      jsonResponse({
+        access_key_id: 'STS.KEY',
+        access_key_secret: 'sts-secret',
+        security_token: 'sts-token',
+        expiration: '2026-12-20T13:00:00Z',
+      }),
+  })
+  assert.equal(snake.accessKeyId, 'STS.KEY')
+  assert.equal(snake.securityToken, 'sts-token')
+})
+
+test('OAuth token exchange accepts camelCase token fields', async () => {
+  const tokens = await exchangeAuthorizationCode({
+    code: 'auth-code',
+    codeVerifier: 'verifier-value',
+    redirectUri: 'http://127.0.0.1:12345/cli/callback',
+    fetchImpl: async () =>
+      jsonResponse({
+        AccessToken: 'access-camel',
+        RefreshToken: 'refresh-camel',
+        ExpiresIn: 1800,
+        TokenType: 'Bearer',
+      }),
+    now: NOW,
+  })
+  assert.equal(tokens.accessToken, 'access-camel')
+  assert.equal(tokens.refreshToken, 'refresh-camel')
+  assert.equal(tokens.expiresAt, NOW + 1_800_000)
 })
 
 test('local OAuth callback rejects a wrong state and completes only the matching request', async () => {
