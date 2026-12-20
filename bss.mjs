@@ -104,6 +104,7 @@ export const buildSignedUrl = ({
   params = {},
   accessKeyId,
   accessKeySecret,
+  securityToken,
   endpoint = BSS_ENDPOINT,
   now = Date.now(),
   nonce = randomUUID().replace(/-/g, ''),
@@ -118,6 +119,8 @@ export const buildSignedUrl = ({
     SignatureNonce: required(nonce, 'nonce'),
     Timestamp: formatTimestamp(now),
   }
+  const token = typeof securityToken === 'string' ? securityToken.trim() : ''
+  if (token) query.SecurityToken = token
   for (const [key, value] of Object.entries(params || {})) {
     if (value !== undefined && value !== null && !(key in query)) query[key] = String(value)
   }
@@ -165,6 +168,7 @@ export const callBss = async ({
   params = {},
   accessKeyId,
   accessKeySecret,
+  securityToken,
   endpoint = BSS_ENDPOINT,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -188,6 +192,7 @@ export const callBss = async ({
         params,
         accessKeyId,
         accessKeySecret,
+        securityToken,
         endpoint,
         now,
         nonce,

@@ -1,0 +1,223 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  OAuthError,
+  buildAuthorizeUrl,
+  createPkce,
+  exchangeAuthorizationCode,
+  exchangeOAuthForSts,
+  normalizeOAuthSite,
+  refreshOAuthToken,
+  startOAuthCallback,
+} from '../oauth.mjs'
+
+const NOW = Date.parse('2026-12-20T12:00:00Z')
+
+const jsonResponse = (body, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+test('OAuth authorize URL uses the public official-cli client and PKCE', () => {
+  const pkce = createPkce()
+  assert.match(pkce.codeVerifier, /^[A-Za-z0-9_-]{43,128}$/)
+  assert.match(pkce.codeChallenge, /^[A-Za-z0-9_-]{43}$/)
+  assert.ok(pkce.state.length >= 32)
+
+  const url = new URL(
+    buildAuthorizeUrl({
+      siteType: 'CN',
+      redirectUri: 'http://127.0.0.1:12345/cli/callback',
+      state: pkce.state,
+      codeChallenge: pkce.codeChallenge,
+    }),
+  )
+  assert.equal(url.origin, 'https://signin.aliyun.com')
+  assert.equal(url.pathname, '/oauth2/v1/auth')
+  assert.equal(url.searchParams.get('client_id'), '4038181954557748008')
+  assert.equal(url.searchParams.get('response_type'), 'code')
+  assert.equal(url.searchParams.get('redirect_uri'), 'http://127.0.0.1:12345/cli/callback')
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256')
+  assert.equal(url.searchParams.get('code_challenge'), pkce.codeChallenge)
+
+  const intl = new URL(
+    buildAuthorizeUrl({
+      siteType: 'INTL',
+      redirectUri: 'http://127.0.0.1:12349/cli/callback',
+      state: pkce.state,
+      codeChallenge: pkce.codeChallenge,
+    }),
+  )
+  assert.equal(intl.origin, 'https://signin.alibabacloud.com')
+  assert.equal(intl.searchParams.get('client_id'), '4103531455503354461')
+  assert.equal(normalizeOAuthSite('intl'), 'INTL')
+  assert.throws(() => normalizeOAuthSite('global'), OAuthError)
+})
+
+test('OAuth authorize URL rejects non-loopback redirects and missing PKCE fields', () => {
+  assert.throws(
+    () =>
+      buildAuthorizeUrl({
+        redirectUri: 'https://example.com/cli/callback',
+        state: 'state',
+        codeChallenge: 'challenge',
+      }),
+    /loopback/,
+  )
+  assert.throws(
+    () =>
+      buildAuthorizeUrl({
+        redirectUri: 'http://127.0.0.1:12345/cli/callback',
+        state: '',
+        codeChallenge: 'challenge',
+      }),
+    /required/,
+  )
+})
+
+test('authorization code exchange sends PKCE and returns a rotating token pair', async () => {
+  let seen = null
+  const tokens = await exchangeAuthorizationCode({
+    siteType: 'CN',
+    code: 'auth-code',
+    codeVerifier: 'verifier-value',
+    redirectUri: 'http://127.0.0.1:12345/cli/callback',
+    fetchImpl: async (url, init) => {
+      seen = { url: String(url), init, body: new URLSearchParams(init.body) }
+      return jsonResponse({
+        access_token: 'access-1',
+        refresh_token: 'refresh-1',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      })
+    },
+    now: NOW,
+  })
+  assert.equal(seen.url, 'https://oauth.aliyun.com/v1/token')
+  assert.equal(seen.body.get('grant_type'), 'authorization_code')
+  assert.equal(seen.body.get('client_id'), '4038181954557748008')
+  assert.equal(seen.body.get('redirect_uri'), 'http://127.0.0.1:12345/cli/callback')
+  assert.equal(seen.body.get('code_verifier'), 'verifier-value')
+  assert.equal(tokens.accessToken, 'access-1')
+  assert.equal(tokens.refreshToken, 'refresh-1')
+  assert.equal(tokens.expiresAt, NOW + 3_600_000)
+})
+
+test('refresh rotates the token pair and classifies invalid_grant as expired', async () => {
+  const refreshed = await refreshOAuthToken({
+    refreshToken: 'refresh-old',
+    now: NOW,
+    fetchImpl: async (url, init) => {
+      const body = new URLSearchParams(init.body)
+      assert.equal(String(url), 'https://oauth.aliyun.com/v1/token')
+      assert.equal(body.get('grant_type'), 'refresh_token')
+      assert.equal(body.get('refresh_token'), 'refresh-old')
+      return jsonResponse({ access_token: 'access-new', refresh_token: 'refresh-new', expires_in: 7200 })
+    },
+  })
+  assert.equal(refreshed.accessToken, 'access-new')
+  assert.equal(refreshed.refreshToken, 'refresh-new')
+  assert.equal(refreshed.expiresAt, NOW + 7_200_000)
+
+  await assert.rejects(
+    () =>
+      refreshOAuthToken({
+        refreshToken: 'refresh-spent',
+        fetchImpl: async () =>
+          jsonResponse({ error: 'invalid_grant', error_description: 'refresh token is invalid' }, 400),
+      }),
+    (error) => {
+      assert.ok(error instanceof OAuthError)
+      assert.equal(error.kind, 'auth')
+      assert.equal(error.stage, 'refresh')
+      assert.equal(error.oauthCode, 'invalid_grant')
+      return true
+    },
+  )
+})
+
+test('OAuth access token exchanges for temporary STS credentials', async () => {
+  let seen = null
+  const sts = await exchangeOAuthForSts({
+    accessToken: 'oauth-access',
+    fetchImpl: async (url, init) => {
+      seen = { url: String(url), init }
+      return jsonResponse({
+        accessKeyId: 'STS.KEY',
+        accessKeySecret: 'sts-secret',
+        securityToken: 'sts-token',
+        expiration: '2026-12-20T13:00:00Z',
+      })
+    },
+  })
+  assert.equal(seen.url, 'https://oauth.aliyun.com/v1/exchange')
+  assert.equal(seen.init.method, 'POST')
+  assert.equal(seen.init.headers.authorization, 'Bearer oauth-access')
+  assert.deepEqual(sts, {
+    accessKeyId: 'STS.KEY',
+    accessKeySecret: 'sts-secret',
+    securityToken: 'sts-token',
+    expiration: Date.parse('2026-12-20T13:00:00Z'),
+  })
+})
+
+test('local OAuth callback rejects a wrong state and completes only the matching request', async () => {
+  const callback = await startOAuthCallback({
+    state: 'expected-state',
+    ports: [0],
+    timeoutMs: 5_000,
+    complete: async (code, redirectUri) => ({ type: 'success', code, redirectUri }),
+  })
+  const wrong = await fetch(callback.redirectUri + '?code=bad&state=wrong')
+  assert.equal(wrong.status, 400)
+
+  const good = await fetch(callback.redirectUri + '?code=right-code&state=expected-state')
+  assert.equal(good.status, 200)
+  assert.deepEqual(await callback.result, {
+    type: 'success',
+    code: 'right-code',
+    redirectUri: callback.redirectUri,
+  })
+})
+
+test('local OAuth callback closes when the sign-in is cancelled', async () => {
+  const controller = new AbortController()
+  const callback = await startOAuthCallback({
+    state: 'expected-state',
+    ports: [0],
+    timeoutMs: 5_000,
+    signal: controller.signal,
+    complete: async () => ({ type: 'success' }),
+  })
+  controller.abort()
+  const result = await callback.result
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /cancelled/i)
+})
+
+test('local OAuth callback rejects concurrent completion requests', async () => {
+  let release
+  let markStarted
+  const started = new Promise((resolve) => {
+    markStarted = resolve
+  })
+  const callback = await startOAuthCallback({
+    state: 'expected-state',
+    ports: [0],
+    timeoutMs: 5_000,
+    complete: async (code) => {
+      markStarted()
+      await new Promise((resolve) => {
+        release = resolve
+      })
+      return { type: 'success', code }
+    },
+  })
+  const firstRequest = fetch(callback.redirectUri + '?code=first&state=expected-state')
+  await started
+  const second = await fetch(callback.redirectUri + '?code=second&state=expected-state')
+  assert.equal(second.status, 409)
+  release()
+  const first = await firstRequest
+  assert.equal(first.status, 200)
+  assert.equal((await callback.result).code, 'first')
+})

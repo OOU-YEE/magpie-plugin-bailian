@@ -109,7 +109,7 @@ test('maskAccessKeyId and scrub never expose an AccessKey, Secret, or API Key', 
   assert.match(scrubbed, /\[redacted\]/)
 })
 
-test('buildUsage maps available amount, cash balance, and coupons to aside windows', () => {
+test('buildUsage returns balance-only cards so Magpie can draw the balance history', () => {
   const usage = _internal.buildUsage({
     balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
     coupons: [
@@ -132,20 +132,12 @@ test('buildUsage maps available amount, cash balance, and coupons to aside windo
   assert.equal(usage.plan, 'Alibaba Cloud · Pay-As-You-Go')
   assert.equal(usage.user, 'LTAI****1234')
   assert.equal(usage.signIn, 'kept')
-  assert.equal(usage.windows.length, 3)
-  assert.equal(usage.windows[0].name, '可用额度')
-  assert.equal(usage.windows[0].balance, 1234.5)
-  assert.equal(usage.windows[0].balanceText, '¥1,234.50')
-  assert.equal(usage.windows[1].name, '现金余额')
-  assert.equal(usage.windows[1].balance, 234.5)
-  assert.equal(usage.windows[2].name, '有效代金券')
-  assert.equal(usage.windows[2].balance, 263.68)
-  assert.equal(usage.windows[2].runsOutAt, '2026-12-25T00:00:00.000Z')
-  assert.equal(usage.windows[2].runsOut, 63.68)
-  assert.ok(usage.windows.every((window) => window.aside === true))
+  assert.equal(usage.kind, 'balance')
+  assert.deepEqual(usage.windows, [])
+  assert.equal(usage.balance, '可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68')
 })
 
-test('buildUsage shows a coupon error row while keeping balance rows', () => {
+test('buildUsage falls back to aside rows when coupon lookup fails', () => {
   const error = new BssError('no permission', { kind: 'permission', bssCode: 'NotAuthorized' })
   const usage = _internal.buildUsage({
     balance: { available: 10, cash: 10, currency: 'CNY' },
@@ -153,9 +145,14 @@ test('buildUsage shows a coupon error row while keeping balance rows', () => {
     couponError: error,
     now: FIXED_NOW,
   })
+  assert.equal(usage.kind, 'balance')
+  assert.equal(usage.balance, undefined)
   assert.equal(usage.windows.length, 3)
+  assert.equal(usage.windows[0].name, '可用额度')
+  assert.equal(usage.windows[1].name, '现金余额')
   assert.equal(usage.windows[2].name, '有效代金券')
   assert.match(usage.windows[2].display, /读取失败/)
+  assert.ok(usage.windows.every((window) => window.aside === true))
 })
 
 test('normalizeEndpoints accept https and reject unsafe or malformed URLs', () => {
@@ -169,7 +166,7 @@ test('normalizeEndpoints accept https and reject unsafe or malformed URLs', () =
   )
 })
 
-test('plugin exposes two login methods and configures a complete provider', async () => {
+test('plugin exposes browser OAuth, manual AccessKey, and model-only login methods', async () => {
   const hooks = await BailianBillingPlugin(
     {},
     { baseURL: 'https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1' },
@@ -196,17 +193,26 @@ test('plugin exposes two login methods and configures a complete provider', asyn
   })
   assert.equal(hooks.auth.provider, 'bailian-billing')
   assert.equal(hooks.provider.id, 'bailian-billing')
-  assert.equal(hooks.auth.methods.length, 2)
+  assert.equal(hooks.auth.methods.length, 3)
+  assert.equal(hooks.auth.methods[0].type, 'oauth')
+  assert.equal(hooks.auth.methods[0].id, 'browser')
   assert.deepEqual(
     hooks.auth.methods[0].prompts.map((prompt) => prompt.key),
-    ['apiKey', 'accessKeyId', 'accessKeySecret'],
-  )
-  assert.equal(hooks.auth.methods[0].prompts[0].type, 'password')
-  assert.equal(hooks.auth.methods[0].prompts[2].type, 'password')
-  assert.deepEqual(
-    hooks.auth.methods[1].prompts.map((prompt) => prompt.key),
     ['apiKey'],
   )
+  assert.equal(hooks.auth.methods[0].prompts[0].type, 'password')
+  assert.deepEqual(
+    hooks.auth.methods[1].prompts.map((prompt) => prompt.key),
+    ['apiKey', 'accessKeyId', 'accessKeySecret'],
+  )
+  assert.equal(hooks.auth.methods[1].prompts[2].type, 'password')
+  assert.deepEqual(
+    hooks.auth.methods[2].prompts.map((prompt) => prompt.key),
+    ['apiKey'],
+  )
+  assert.equal(hooks.auth.refreshLead, _internal.OAUTH_REFRESH_LEAD_MS)
+  assert.equal(hooks.auth.rotating, true)
+  assert.equal(typeof hooks.auth.refresh, 'function')
 })
 
 test('config preserves a user-selected provider name and custom API URL', async () => {
@@ -313,7 +319,7 @@ test('authorize reports API Key, BSS permission, and BSS auth failures safely', 
     { billing: true },
   )
   assert.equal(badSignature.type, 'failed')
-  assert.match(badSignature.error, /AccessKey/)
+  assert.match(badSignature.error, /credentials|凭据/)
   assert.equal(badSignature.error.includes(SECRET), false)
 })
 
@@ -376,7 +382,9 @@ test('usage uses full RAM credentials and masks the AccessKey ID', async () => {
     key: API_KEY,
     metadata: { mode: 'full', accessKeyId: AK, accessKeySecret: SECRET },
   }))
-  assert.equal(result.windows.length, 3)
+  assert.equal(result.kind, 'balance')
+  assert.deepEqual(result.windows, [])
+  assert.equal(result.balance, '可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68')
   assert.equal(result.user, 'LTAI****1234')
   assert.equal(result.signIn, 'kept')
   assert.deepEqual(calls.map((call) => call.action).sort(), ['QueryAccountBalance', 'QueryCashCoupons'])
@@ -403,7 +411,9 @@ test('model-only and legacy usage records choose the right credential mode', asy
     key: SECRET,
     metadata: { accessKeyId: AK, endpoint: 'https://business.aliyuncs.com/' },
   }))
-  assert.equal(result.windows.length, 3)
+  assert.equal(result.kind, 'balance')
+  assert.deepEqual(result.windows, [])
+  assert.match(result.balance, /可用额度 ¥1,234\.50/)
   assert.equal(legacy.calls.length, 2)
 })
 
@@ -416,7 +426,8 @@ test('usage caches successful reads for 60 seconds and separates credentials', a
     metadata: { mode: 'full', accessKeyId: AK, accessKeySecret: SECRET },
   })
   const first = await usage(getAuth)
-  assert.equal(first.windows.length, 3)
+  assert.equal(first.kind, 'balance')
+  assert.deepEqual(first.windows, [])
   assert.equal(calls.length, 2)
   now += 30_000
   const cached = await usage(getAuth)
@@ -441,8 +452,225 @@ test('usage marks rejected RAM credentials as expired and never leaks secrets', 
   }))
   assert.equal(result.windows.length, 0)
   assert.equal(result.signIn, 'expired')
-  assert.match(result.error, /AccessKey/)
+  assert.match(result.error, /credentials|凭据/)
   assert.equal(result.error.includes(API_KEY), false)
   assert.equal(result.error.includes(SECRET), false)
   assert.equal(result.error.includes(AK), false)
+})
+
+const OAUTH_ACCESS = 'oauth-access-test'
+const OAUTH_REFRESH = 'oauth-refresh-test'
+const STS_ID = 'STS.TESTKEY1234'
+const STS_SECRET = 'STS_TEST_SECRET_123456'
+const STS_TOKEN = 'STS_TEST_TOKEN_123456'
+
+const makeOAuthFetch = (overrides = {}) => {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(String(url))
+    calls.push({ url: String(url), parsed, init })
+    if (parsed.hostname === 'oauth.aliyun.com') {
+      if (parsed.pathname === '/v1/token') {
+        if (overrides.tokenStatus) {
+          return jsonResponse({ error: 'invalid_grant', error_description: 'expired' }, overrides.tokenStatus)
+        }
+        return jsonResponse({
+          access_token: overrides.accessToken || OAUTH_ACCESS,
+          refresh_token: overrides.refreshToken || OAUTH_REFRESH,
+          expires_in: 3600,
+          token_type: 'Bearer',
+        })
+      }
+      if (parsed.pathname === '/v1/exchange') {
+        if (overrides.exchangeStatus) {
+          return jsonResponse({ error: 'invalid_token', error_description: 'expired' }, overrides.exchangeStatus)
+        }
+        return jsonResponse({
+          accessKeyId: STS_ID,
+          accessKeySecret: STS_SECRET,
+          securityToken: STS_TOKEN,
+          expiration: new Date(FIXED_NOW + 3_600_000).toISOString(),
+        })
+      }
+    }
+    if (parsed.pathname.endsWith('/models')) return jsonResponse(modelsBody)
+    const action = parsed.searchParams.get('Action')
+    if (action === 'QueryAccountBalance') return jsonResponse(balanceBody)
+    if (action === 'QueryCashCoupons') return jsonResponse(couponsBody)
+    throw new Error('unexpected URL ' + url)
+  }
+  return { calls, fetchImpl }
+}
+
+test('browser OAuth sign-in exchanges PKCE, STS, model access, and billing before succeeding', async () => {
+  const oauth = makeOAuthFetch()
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(oauth.fetchImpl, { oauthPorts: [0], loginTimeoutMs: 5_000 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY })
+  assert.equal(flow.method, 'auto')
+  const authorizeUrl = new URL(flow.url)
+  assert.equal(authorizeUrl.searchParams.get('client_id'), '4038181954557748008')
+  assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 'S256')
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+
+  const callbackResponse = await fetch(
+    redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state),
+  )
+  assert.equal(callbackResponse.status, 200)
+  const result = await flow.callback()
+  assert.equal(result.type, 'success')
+  assert.equal(result.access, OAUTH_ACCESS)
+  assert.equal(result.refresh, OAUTH_REFRESH)
+  assert.equal(result.expires, FIXED_NOW + 3_600_000)
+  assert.deepEqual(result.metadata, {
+    mode: 'oauth',
+    apiKey: API_KEY,
+    baseURL: _internal.DEFAULT_BASE_URL,
+    endpoint: _internal.BSS_ENDPOINT,
+    oauthSiteType: 'CN',
+  })
+
+  const tokenCall = oauth.calls.find((call) => call.parsed.pathname === '/v1/token')
+  assert.ok(tokenCall)
+  const tokenBody = new URLSearchParams(tokenCall.init.body)
+  assert.equal(tokenBody.get('redirect_uri'), redirectUri)
+  const exchangeCall = oauth.calls.find((call) => call.parsed.pathname === '/v1/exchange')
+  assert.equal(exchangeCall.init.headers.authorization, 'Bearer ' + OAUTH_ACCESS)
+  const billingCalls = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
+  assert.equal(billingCalls.length, 2)
+  assert.ok(billingCalls.every((call) => call.parsed.searchParams.get('SecurityToken') === STS_TOKEN))
+})
+
+test('OAuth refresh hook returns the rotated token pair for Magpie to persist', async () => {
+  const oauth = makeOAuthFetch({
+    accessToken: 'oauth-access-rotated',
+    refreshToken: 'oauth-refresh-rotated',
+  })
+  const refresh = _internal.refreshOAuthCredential({}, deps(oauth.fetchImpl))
+  const result = await refresh({
+    type: 'oauth',
+    access: OAUTH_ACCESS,
+    refresh: OAUTH_REFRESH,
+    metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
+  })
+  assert.deepEqual(result, {
+    access: 'oauth-access-rotated',
+    refresh: 'oauth-refresh-rotated',
+    expires: FIXED_NOW + 3_600_000,
+  })
+  const body = new URLSearchParams(oauth.calls[0].init.body)
+  assert.equal(body.get('grant_type'), 'refresh_token')
+  assert.equal(body.get('refresh_token'), OAUTH_REFRESH)
+})
+
+test('OAuth refresh rejects a spent refresh token as an expired sign-in without leaking it', async () => {
+  const oauth = makeOAuthFetch({ tokenStatus: 400 })
+  const refresh = _internal.refreshOAuthCredential({}, deps(oauth.fetchImpl))
+  await assert.rejects(
+    () =>
+      refresh({
+        type: 'oauth',
+        access: OAUTH_ACCESS,
+        refresh: OAUTH_REFRESH,
+        metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
+      }),
+    (error) => {
+      assert.equal(error.signIn, 'expired')
+      assert.equal(error.message.includes(OAUTH_ACCESS), false)
+      assert.equal(error.message.includes(OAUTH_REFRESH), false)
+      assert.equal(error.message.includes(API_KEY), false)
+      return true
+    },
+  )
+})
+
+test('browser OAuth sign-in follows Magpie cancellation and closes its callback server', async () => {
+  const controller = new AbortController()
+  const authorizeFlow = _internal.makeOAuthAuthorize(
+    {},
+    {
+      fetchImpl: async () => {
+        throw new Error('unexpected network request')
+      },
+      now: Date.now,
+      timeoutMs: 1_000,
+      loginTimeoutMs: 5_000,
+      oauthPorts: [0],
+    },
+  )
+  const flow = await authorizeFlow({ apiKey: API_KEY }, { signal: controller.signal })
+  assert.match(flow.url, /^https:\/\/signin\.aliyun\.com\/oauth2\/v1\/auth\?/)
+  controller.abort()
+  const result = await flow.callback(undefined, { signal: controller.signal })
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /cancelled/i)
+})
+
+test('OAuth usage exchanges a temporary STS token, reuses it, and builds the balance card', async () => {
+  const oauth = makeOAuthFetch()
+  let now = FIXED_NOW
+  const usage = _internal.makeUsage({}, deps(oauth.fetchImpl, { now: () => now }), new Map())
+  const getAuth = async () => ({
+    type: 'oauth',
+    access: OAUTH_ACCESS,
+    refresh: OAUTH_REFRESH,
+    expires: FIXED_NOW + 3_600_000,
+    metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
+  })
+
+  const first = await usage(getAuth)
+  assert.equal(first.kind, 'balance')
+  assert.equal(first.balance, '可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68')
+  assert.equal(first.user, 'Alibaba Cloud OAuth')
+  assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
+  const billing = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
+  assert.equal(billing.length, 2)
+  assert.ok(billing.every((call) => call.parsed.searchParams.get('SecurityToken') === STS_TOKEN))
+
+  now += 60_001
+  const second = await usage(getAuth)
+  assert.equal(second.kind, 'balance')
+  assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
+  assert.equal(oauth.calls.filter((call) => call.parsed.searchParams.has('Action')).length, 4)
+  assert.equal(JSON.stringify(first).includes(STS_SECRET), false)
+  assert.equal(JSON.stringify(first).includes(STS_TOKEN), false)
+  assert.equal(JSON.stringify(first).includes(OAUTH_ACCESS), false)
+  assert.equal(JSON.stringify(first).includes(OAUTH_REFRESH), false)
+})
+
+test('OAuth usage marks a rejected access token as expired and never leaks OAuth tokens', async () => {
+  const oauth = makeOAuthFetch({ exchangeStatus: 401 })
+  const usage = _internal.makeUsage({}, deps(oauth.fetchImpl), new Map())
+  const result = await usage(async () => ({
+    type: 'oauth',
+    access: OAUTH_ACCESS,
+    refresh: OAUTH_REFRESH,
+    metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
+  }))
+  assert.equal(result.signIn, 'expired')
+  assert.equal(result.windows.length, 0)
+  assert.equal(result.error.includes(OAUTH_ACCESS), false)
+  assert.equal(result.error.includes(OAUTH_REFRESH), false)
+  assert.equal(result.error.includes(API_KEY), false)
+})
+
+test('loader and model sync accept OAuth credentials while keeping the Bailian API Key separate', async () => {
+  const auth = async () => ({
+    type: 'oauth',
+    access: OAUTH_ACCESS,
+    refresh: OAUTH_REFRESH,
+    metadata: { mode: 'oauth', apiKey: API_KEY, baseURL: _internal.DEFAULT_BASE_URL },
+  })
+  assert.deepEqual(await _internal.makeLoader({})(auth), {
+    baseURL: _internal.DEFAULT_BASE_URL,
+    apiKey: API_KEY,
+  })
+  const oauth = makeOAuthFetch()
+  const models = _internal.makeModels({}, deps(oauth.fetchImpl))
+  const live = await models({ models: { old: {} } }, { auth: await auth() })
+  assert.deepEqual(Object.keys(live), ['qwen-plus', 'qwen3-vl-plus'])
+  assert.match(oauth.calls[0].url, /\/models\?limit=100$/)
 })

@@ -18,6 +18,17 @@ import {
   queryCashCoupons,
   summarizeCoupons,
 } from './bss.mjs'
+import {
+  OAUTH_SITES,
+  OAuthError,
+  buildAuthorizeUrl,
+  createPkce,
+  exchangeAuthorizationCode,
+  exchangeOAuthForSts,
+  normalizeOAuthSite,
+  refreshOAuthToken,
+  startOAuthCallback,
+} from './oauth.mjs'
 
 const ID = 'bailian-billing'
 const DISPLAY_NAME = 'Bailian Complete'
@@ -26,6 +37,8 @@ const TIMEOUT_MS = 20_000
 const CACHE_TTL_MS = 60_000
 const RETRY_DELAY_MS = 250
 const MAX_ERROR = 300
+const OAUTH_REFRESH_LEAD_MS = 120_000
+const OAUTH_STS_EARLY_MS = 60_000
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -81,13 +94,13 @@ export const scrub = (value, secrets = []) => {
 const boundedError = (message, secrets) => scrub(message, secrets).slice(0, MAX_ERROR)
 
 const MSG_NO_AUTH =
-  'Alibaba Cloud billing: no AccessKey sign-in was saved. Sign in again with a RAM read-only AccessKey. · 阿里云余额：没有保存 AccessKey 登录信息，请重新登录只读 RAM 账号。'
+  'Alibaba Cloud billing: no browser OAuth or AccessKey sign-in was saved. Sign in again to enable the balance card. · 阿里云余额：没有保存浏览器 OAuth 或 AccessKey 登录信息，请重新登录以启用余额卡片。'
 
 const MSG_AUTH =
-  'Alibaba Cloud rejected this AccessKey or Secret. Sign in again. · 阿里云 AccessKey 或 Secret 无效，请重新登录。'
+  'Alibaba Cloud rejected these credentials or they expired. Sign in again. · 阿里云凭据无效或已过期，请重新登录。'
 
 const MSG_PERMISSION =
-  'The RAM user needs BSS read permissions bss:DescribeAcccount and bss:DescribeCoupons. · 当前 RAM 用户缺少 BSS 只读权限：需要 bss:DescribeAcccount 与 bss:DescribeCoupons。'
+  'The signed-in Alibaba Cloud identity needs BSS read permissions bss:DescribeAcccount and bss:DescribeCoupons. For a RAM user, attach a read-only policy. · 当前阿里云身份缺少 BSS 只读权限：需要 bss:DescribeAcccount 与 bss:DescribeCoupons；RAM 用户请绑定只读策略。'
 
 const MSG_NETWORK =
   'Could not reach Alibaba Cloud BSS. Check network or proxy and try again. · 无法连接阿里云 BSS，请检查网络或代理后重试。'
@@ -96,7 +109,22 @@ const MSG_INVALID =
   'Alibaba Cloud BSS returned an unreadable response. Try again later. · 阿里云 BSS 返回了无法解析的响应，请稍后重试。'
 
 const MSG_NO_BILLING_AUTH =
-  'Bailian: this sign-in has an API Key only, so billing is not available. Sign in again with a RAM AccessKey to enable the balance card. · 当前登录仅包含 API Key，未绑定 RAM AccessKey，无法显示余额卡片；重新登录并填写只读 AccessKey 即可启用。'
+  'Bailian: this sign-in has an API Key only, so billing is not available. Sign in again with Alibaba Cloud browser authorization or a RAM AccessKey to enable the balance card. · 当前登录仅包含 API Key，未绑定阿里云登录，无法显示余额卡片；重新登录并使用浏览器授权或只读 AccessKey 即可启用。'
+
+const MSG_OAUTH_LOGIN =
+  'Alibaba Cloud OAuth sign-in failed or expired. Start browser sign-in again. · 阿里云 OAuth 登录失败或已过期，请重新发起浏览器授权。'
+
+const MSG_OAUTH_REFRESH =
+  'Alibaba Cloud OAuth sign-in has expired. Start browser sign-in again. · 阿里云 OAuth 登录已失效，请重新发起浏览器授权。'
+
+const MSG_OAUTH_APP =
+  'Alibaba Cloud did not allow the official-cli OAuth app for this identity. An administrator must install official-cli under RAM > OAuth apps and add the current RAM user or role to its allowed identities. · 当前身份未获准使用 official-cli OAuth 应用。请由管理员在 RAM 控制台的 OAuth 应用中安装 official-cli，并将当前 RAM 用户或角色加入允许访问身份。'
+
+const MSG_OAUTH_NETWORK =
+  'Could not reach Alibaba Cloud OAuth. Check network or proxy and try again. · 无法连接阿里云 OAuth，请检查网络或代理后重试。'
+
+const MSG_OAUTH_INVALID =
+  'Alibaba Cloud OAuth returned an unreadable response. Try again later. · 阿里云 OAuth 返回了无法解析的响应，请稍后重试。'
 
 const MSG_API_AUTH =
   'Bailian rejected this API Key. Sign in again with a valid Bailian API Key. · 百炼 API Key 无效或被拒绝，请重新登录并填写有效 API Key。'
@@ -127,6 +155,23 @@ const describeBssError = (error, secrets = []) => {
   return boundedError(error && error.message ? error.message : MSG_INVALID, secrets)
 }
 
+const describeOAuthError = (error, secrets = [], stage = 'login') => {
+  if (error instanceof OAuthError) {
+    if (error.kind === 'auth') return boundedError(stage === 'refresh' ? MSG_OAUTH_REFRESH : MSG_OAUTH_LOGIN, secrets)
+    if (error.kind === 'permission') return boundedError(MSG_OAUTH_APP, secrets)
+    if (error.kind === 'network') return boundedError(MSG_OAUTH_NETWORK, secrets)
+    if (error.kind === 'server') {
+      return boundedError(
+        `Alibaba Cloud OAuth returned HTTP ${error.httpStatus || '5xx'}. Try again later. · 阿里云 OAuth 返回 HTTP ${error.httpStatus || '5xx'}，请稍后重试。`,
+        secrets,
+      )
+    }
+    if (error.kind === 'local' && error.message) return boundedError(error.message, secrets)
+    if (error.kind === 'invalid') return boundedError(MSG_OAUTH_INVALID, secrets)
+  }
+  return boundedError(error && error.message ? error.message : MSG_OAUTH_INVALID, secrets)
+}
+
 const describeModelsError = (error, secrets = []) => {
   if (error instanceof BailianModelsError) {
     if (error.kind === 'auth') return boundedError(MSG_API_AUTH, secrets)
@@ -149,7 +194,7 @@ const couponErrorDisplay = (error) => {
     if (error.kind === 'permission') return '读取失败：缺少 bss:DescribeCoupons · unavailable'
     if (error.kind === 'network') return '读取失败：网络不可用 · unavailable'
     if (error.kind === 'server') return '读取失败：BSS 暂时不可用 · unavailable'
-    if (error.kind === 'auth') return '读取失败：AccessKey 无效 · unavailable'
+    if (error.kind === 'auth') return '读取失败：登录已失效 · unavailable'
   }
   return '读取失败 · unavailable'
 }
@@ -178,54 +223,38 @@ export const buildUsage = ({
   now = Date.now(),
 } = {}) => {
   const windows = []
+  const parts = []
   const currency = balance && balance.currency ? balance.currency : 'CNY'
   const available = balance ? formatMoney(balance.available, currency) : null
   const cash = balance ? formatMoney(balance.cash, currency) : null
+  const wallet = (name, money) => ({
+    name,
+    balance: money.balance,
+    balanceText: money.text,
+    unit: money.unit,
+    aside: true,
+  })
 
-  if (available) {
-    windows.push({
-      name: '可用额度',
-      balance: available.balance,
-      balanceText: available.text,
-      unit: available.unit,
-      aside: true,
-    })
-  }
-  if (cash) {
-    windows.push({
-      name: '现金余额',
-      balance: cash.balance,
-      balanceText: cash.text,
-      unit: cash.unit,
-      aside: true,
-    })
-  }
-  if (coupons) {
-    const summary = summarizeCoupons(coupons, now)
-    const money = formatMoney(summary.total, currency)
-    if (money) {
-      const window = {
-        name: '有效代金券',
-        balance: money.balance,
-        balanceText: money.text,
-        unit: money.unit,
-        aside: true,
-      }
-      if (summary.nearest) {
-        window.runsOutAt = summary.nearest.at
-        window.runsOut = summary.nearest.amount
-      }
-      windows.push(window)
-    }
-  } else if (couponError) {
+  if (couponError) {
+    if (available) windows.push(wallet('可用额度', available))
+    if (cash) windows.push(wallet('现金余额', cash))
     windows.push({
       name: '有效代金券',
       display: couponErrorDisplay(couponError),
       aside: true,
     })
+  } else {
+    if (available) parts.push(`可用额度 ${available.text}`)
+    if (cash) parts.push(`现金余额 ${cash.text}`)
+    if (coupons) {
+      const summary = summarizeCoupons(coupons, now)
+      const money = formatMoney(summary.total, currency)
+      if (money) parts.push(`有效代金券 ${money.text}`)
+    }
   }
 
-  const out = { plan: 'Alibaba Cloud · Pay-As-You-Go', windows, signIn: 'kept' }
+  const out = { kind: 'balance', plan: 'Alibaba Cloud · Pay-As-You-Go', windows, signIn: 'kept' }
+  if (parts.length) out.balance = parts.join(' · ')
   const label = text(user)
   if (label) out.user = label
   return out
@@ -234,12 +263,16 @@ export const buildUsage = ({
 const usageError = (message, secrets, error = null) => ({
   windows: [],
   error: boundedError(message, secrets),
-  signIn: error instanceof BssError && error.kind === 'auth' ? 'expired' : 'kept',
+  signIn:
+    (error instanceof BssError && error.kind === 'auth') || (error instanceof OAuthError && error.kind === 'auth')
+      ? 'expired'
+      : 'kept',
 })
 
-const bssCredentials = ({ accessKeyId, accessKeySecret, endpoint, deps }) => ({
+const bssCredentials = ({ accessKeyId, accessKeySecret, securityToken, endpoint, deps }) => ({
   accessKeyId,
   accessKeySecret,
+  securityToken,
   endpoint,
   fetchImpl: deps.fetchImpl,
   timeoutMs: deps.timeoutMs,
@@ -247,6 +280,42 @@ const bssCredentials = ({ accessKeyId, accessKeySecret, endpoint, deps }) => ({
   retryDelayMs: deps.retryDelayMs,
   now: deps.now(),
 })
+
+const endpointForSite = (options, siteType) =>
+  normalizeEndpoint((options && options.endpoint) || OAUTH_SITES[siteType].defaultEndpoint)
+
+const checkFullSignIn = async ({
+  apiKey,
+  baseURL,
+  endpoint,
+  accessKeyId,
+  accessKeySecret,
+  securityToken,
+  secrets,
+  deps,
+}) => {
+  const modelCheck = validateBailianKey(apiKey, {
+    baseURL,
+    fetchImpl: deps.fetchImpl,
+    timeoutMs: deps.timeoutMs,
+    source: SOURCE,
+  })
+  const credentials = { accessKeyId, accessKeySecret, securityToken, endpoint, deps }
+  const checks = await Promise.allSettled([
+    modelCheck,
+    queryAccountBalance(credentials, bssCredentials(credentials)),
+    queryCashCoupons(credentials, bssCredentials(credentials)),
+  ])
+  if (checks[0].status === 'rejected') return describeModelsError(checks[0].reason, secrets)
+  const failures = checks
+    .slice(1)
+    .filter((item) => item.status === 'rejected')
+    .map((item) => item.reason)
+  if (!failures.length) return null
+  const authFailure = failures.find((error) => error instanceof BssError && error.kind === 'auth')
+  const permissionFailure = failures.find((error) => error instanceof BssError && error.kind === 'permission')
+  return describeBssError(authFailure || permissionFailure || failures[0], secrets)
+}
 
 const authorize = async (inputs, options, deps, { billing = true } = {}) => {
   const apiKey = normalizeApiKey(inputs && inputs.apiKey)
@@ -294,31 +363,16 @@ const authorize = async (inputs, options, deps, { billing = true } = {}) => {
     return failed(error.message)
   }
 
-  const modelCheck = validateBailianKey(apiKey, {
+  const billingError = await checkFullSignIn({
+    apiKey,
     baseURL,
-    fetchImpl: deps.fetchImpl,
-    timeoutMs: deps.timeoutMs,
-    source: SOURCE,
+    endpoint,
+    accessKeyId,
+    accessKeySecret,
+    secrets,
+    deps,
   })
-  const credentials = { accessKeyId, accessKeySecret, endpoint, deps }
-  const checks = await Promise.allSettled([
-    modelCheck,
-    queryAccountBalance(credentials, bssCredentials(credentials)),
-    queryCashCoupons(credentials, bssCredentials(credentials)),
-  ])
-  if (checks[0].status === 'rejected') {
-    return failed(describeModelsError(checks[0].reason, secrets))
-  }
-  const failures = checks
-    .slice(1)
-    .filter((item) => item.status === 'rejected')
-    .map((item) => item.reason)
-  if (failures.length) {
-    const authFailure = failures.find((error) => error instanceof BssError && error.kind === 'auth')
-    const permissionFailure = failures.find((error) => error instanceof BssError && error.kind === 'permission')
-    const chosen = authFailure || permissionFailure || failures[0]
-    return failed(describeBssError(chosen, secrets))
-  }
+  if (billingError) return failed(billingError)
   const metadata = {
     mode: 'full',
     accessKeyId,
@@ -333,6 +387,171 @@ const authorize = async (inputs, options, deps, { billing = true } = {}) => {
     apiKey,
     accountId: accessKeyId,
     metadata,
+  }
+}
+
+const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
+  const signInSignal = context && context.signal
+  if (signInSignal && signInSignal.aborted) {
+    return {
+      type: 'failed',
+      error: 'Alibaba Cloud OAuth sign-in was cancelled. · 阿里云 OAuth 登录已取消。',
+    }
+  }
+  const apiKey = normalizeApiKey(inputs && inputs.apiKey)
+  const secrets = [apiKey]
+  if (!apiKey) {
+    return { type: 'failed', error: boundedError('Bailian API Key is required. · 缺少百炼 API Key。', secrets) }
+  }
+
+  let baseURL = DEFAULT_BASE_URL
+  let siteType = 'CN'
+  let endpoint = BSS_ENDPOINT
+  try {
+    baseURL = normalizeBaseURL(options && options.baseURL)
+    siteType = normalizeOAuthSite(options && options.oauthSite)
+    endpoint = endpointForSite(options, siteType)
+  } catch (error) {
+    const message = error instanceof OAuthError ? describeOAuthError(error, secrets) : error.message
+    return { type: 'failed', error: boundedError(message, secrets) }
+  }
+
+  const pkce = createPkce()
+  let oauthCallback
+  try {
+    oauthCallback = await startOAuthCallback({
+      state: pkce.state,
+      ports: deps.oauthPorts,
+      timeoutMs: deps.loginTimeoutMs,
+      signal: signInSignal,
+      complete: async (code, redirectUri) => {
+        let tokens
+        try {
+          tokens = await exchangeAuthorizationCode({
+            siteType,
+            code,
+            codeVerifier: pkce.codeVerifier,
+            redirectUri,
+            fetchImpl: deps.fetchImpl,
+            timeoutMs: deps.timeoutMs,
+            now: deps.now(),
+            userAgent: SOURCE,
+          })
+        } catch (error) {
+          return { type: 'failed', error: describeOAuthError(error, secrets) }
+        }
+        secrets.push(tokens.accessToken, tokens.refreshToken)
+
+        let sts
+        try {
+          sts = await exchangeOAuthForSts({
+            siteType,
+            accessToken: tokens.accessToken,
+            fetchImpl: deps.fetchImpl,
+            timeoutMs: deps.timeoutMs,
+            userAgent: SOURCE,
+          })
+        } catch (error) {
+          return { type: 'failed', error: describeOAuthError(error, secrets) }
+        }
+        secrets.push(sts.accessKeyId, sts.accessKeySecret, sts.securityToken)
+
+        const billingError = await checkFullSignIn({
+          apiKey,
+          baseURL,
+          endpoint,
+          accessKeyId: sts.accessKeyId,
+          accessKeySecret: sts.accessKeySecret,
+          securityToken: sts.securityToken,
+          secrets,
+          deps,
+        })
+        if (billingError) return { type: 'failed', error: billingError }
+
+        return {
+          type: 'success',
+          access: tokens.accessToken,
+          refresh: tokens.refreshToken,
+          expires: tokens.expiresAt,
+          metadata: {
+            mode: 'oauth',
+            apiKey,
+            baseURL,
+            endpoint,
+            oauthSiteType: siteType,
+          },
+        }
+      },
+    })
+  } catch (error) {
+    return { type: 'failed', error: describeOAuthError(error, secrets) }
+  }
+
+  const waitForCallback = (callbackContext = {}) => {
+    const callbackSignal = callbackContext && callbackContext.signal
+    if (callbackSignal) {
+      const onAbort = () => oauthCallback.cancel()
+      if (callbackSignal.aborted) onAbort()
+      else {
+        callbackSignal.addEventListener('abort', onAbort, { once: true })
+        oauthCallback.result.finally(() => callbackSignal.removeEventListener('abort', onAbort)).catch(() => {})
+      }
+    }
+    return oauthCallback.result
+  }
+
+  return {
+    url: buildAuthorizeUrl({
+      siteType,
+      redirectUri: oauthCallback.redirectUri,
+      state: pkce.state,
+      codeChallenge: pkce.codeChallenge,
+    }),
+    instructions:
+      'Sign in with an Alibaba Cloud identity that is allowed to use the official-cli OAuth app, then approve access. · 请使用已获准访问 official-cli OAuth 应用的身份登录并授权。',
+    method: 'auto',
+    callback: waitForCallback,
+  }
+}
+
+const refreshOAuthCredential = (options, deps) => async (auth) => {
+  if (!isPlainObject(auth) || auth.type !== 'oauth') return undefined
+  const accessToken = text(auth.access)
+  const refreshToken = text(auth.refresh)
+  if (!accessToken || !refreshToken) return undefined
+  const meta = isPlainObject(auth.metadata) ? auth.metadata : {}
+  const apiKey = normalizeApiKey(meta.apiKey)
+  const secrets = [apiKey, accessToken, refreshToken]
+
+  let siteType = 'CN'
+  try {
+    siteType = normalizeOAuthSite(meta.oauthSiteType || (options && options.oauthSite))
+  } catch (error) {
+    throw new Error(describeOAuthError(error, secrets, 'refresh'))
+  }
+
+  let tokens
+  try {
+    tokens = await refreshOAuthToken({
+      siteType,
+      refreshToken,
+      fetchImpl: deps.fetchImpl,
+      timeoutMs: deps.timeoutMs,
+      now: deps.now(),
+      userAgent: SOURCE,
+    })
+  } catch (error) {
+    const message = describeOAuthError(error, secrets, 'refresh')
+    if (error instanceof OAuthError && error.kind === 'auth') {
+      throw Object.assign(new Error(message), { signIn: 'expired' })
+    }
+    throw new Error(message)
+  }
+
+  return {
+    access: tokens.accessToken,
+    refresh: tokens.refreshToken || refreshToken,
+    expires: tokens.expiresAt,
   }
 }
 
@@ -361,8 +580,15 @@ const makeLoginMethods = (options, deps) => {
 
   return [
     {
+      type: 'oauth',
+      id: 'browser',
+      label: 'Bailian API Key + Alibaba Cloud browser sign-in (models + balance, recommended) · 百炼模型 + 余额（浏览器授权，推荐）',
+      prompts: [apiKeyPrompt],
+      authorize: makeOAuthAuthorize(options, deps),
+    },
+    {
       type: 'api',
-      label: 'Bailian API Key + RAM AccessKey (models + billing, recommended) · 百炼模型 + 余额（推荐）',
+      label: 'Bailian API Key + RAM AccessKey (manual compatibility) · 百炼模型 + 余额（手工 AccessKey 兼容）',
       prompts: [apiKeyPrompt, accessKeyIdPrompt, accessKeySecretPrompt],
       authorize: (inputs) => authorize(inputs, options, deps, { billing: true }),
     },
@@ -402,8 +628,8 @@ const modelAuthFrom = (auth) => {
   if (!isPlainObject(auth)) return null
   const meta = isPlainObject(auth.metadata) ? auth.metadata : {}
   const mode = text(meta.mode)
-  if (mode !== 'full' && mode !== 'model') return null
-  const apiKey = normalizeApiKey(auth.key || meta.apiKey)
+  if (mode !== 'full' && mode !== 'model' && mode !== 'oauth') return null
+  const apiKey = normalizeApiKey(meta.apiKey || auth.key)
   if (!apiKey) return null
   let baseURL = DEFAULT_BASE_URL
   try {
@@ -458,44 +684,27 @@ const makeModels = (options, deps) => async (provider, ctx) => {
   }
 }
 
-const cacheKeyFor = (endpoint, accessKeyId, accessKeySecret) =>
-  createHash('sha256').update(`${endpoint}\n${accessKeyId}\n${accessKeySecret}`).digest('hex')
+const cacheKeyFor = (...parts) => createHash('sha256').update(parts.join('\n')).digest('hex')
 
-const makeUsage = (options, deps, cache) => async (getAuth) => {
-  let auth = null
-  try {
-    auth = typeof getAuth === 'function' ? await getAuth() : null
-  } catch {
-    auth = null
-  }
-  const meta = auth && isPlainObject(auth.metadata) ? auth.metadata : {}
-  const mode = text(meta.mode)
-  const accessKeyId = normalizeAccessKeyId(meta.accessKeyId)
-  let accessKeySecret = normalizeSecret(meta.accessKeySecret)
-  if (!accessKeySecret && (!mode || mode === 'billing')) accessKeySecret = normalizeSecret(auth && auth.key)
-  const apiKey = normalizeApiKey(auth && auth.key)
-  const secrets = [apiKey, accessKeySecret, accessKeyId]
-  if (mode === 'model') return usageError(MSG_NO_BILLING_AUTH, secrets)
-  if (!accessKeyId || !accessKeySecret) return usageError(MSG_NO_AUTH, secrets)
-
-  let endpoint = BSS_ENDPOINT
-  try {
-    endpoint = normalizeEndpoint((options && options.endpoint) || meta.endpoint)
-  } catch (error) {
-    return usageError(error.message, secrets)
-  }
-
-  const now = deps.now()
-  const cacheKey = cacheKeyFor(endpoint, accessKeyId, accessKeySecret)
+const readBillingCard = async ({
+  credentials,
+  secrets,
+  user,
+  endpoint,
+  deps,
+  cache,
+  cacheKey,
+  now,
+}) => {
   if (deps.cacheTtlMs > 0) {
     const hit = cache.get(cacheKey)
     if (hit && now - hit.at < deps.cacheTtlMs) return hit.value
   }
 
-  const credentials = { accessKeyId, accessKeySecret, endpoint, deps }
+  const signed = { ...credentials, endpoint, deps }
   const [balanceResult, couponResult] = await Promise.allSettled([
-    queryAccountBalance(credentials, bssCredentials(credentials)),
-    queryCashCoupons(credentials, bssCredentials(credentials)),
+    queryAccountBalance(signed, bssCredentials(signed)),
+    queryCashCoupons(signed, bssCredentials(signed)),
   ])
   if (balanceResult.status === 'rejected') {
     const error = balanceResult.reason
@@ -514,11 +723,112 @@ const makeUsage = (options, deps, cache) => async (getAuth) => {
     balance: balanceResult.value,
     coupons,
     couponError,
-    user: maskAccessKeyId(accessKeyId),
+    user,
     now,
   })
   if (!couponError && deps.cacheTtlMs > 0) cache.set(cacheKey, { at: now, value })
   return value
+}
+
+const readOAuthSts = async ({ siteType, accessToken, deps, stsCache }) => {
+  const now = deps.now()
+  const key = cacheKeyFor('sts', siteType, accessToken)
+  const hit = stsCache.get(key)
+  if (hit && hit.expiration - now > OAUTH_STS_EARLY_MS) return hit
+  const sts = await exchangeOAuthForSts({
+    siteType,
+    accessToken,
+    fetchImpl: deps.fetchImpl,
+    timeoutMs: deps.timeoutMs,
+    userAgent: SOURCE,
+  })
+  stsCache.set(key, sts)
+  return sts
+}
+
+const makeUsage = (options, deps, cache, stsCache = new Map()) => async (getAuth) => {
+  let auth = null
+  try {
+    auth = typeof getAuth === 'function' ? await getAuth() : null
+  } catch {
+    auth = null
+  }
+  const meta = auth && isPlainObject(auth.metadata) ? auth.metadata : {}
+  const mode = text(meta.mode)
+  const apiKey = normalizeApiKey(meta.apiKey || (auth && auth.key))
+  if (mode === 'model') return usageError(MSG_NO_BILLING_AUTH, [apiKey])
+
+  if (mode === 'oauth') {
+    const accessToken = text(auth && auth.access)
+    const refreshToken = text(auth && auth.refresh)
+    const secrets = [apiKey, accessToken, refreshToken]
+    if (!accessToken) return usageError(MSG_NO_AUTH, secrets)
+
+    let siteType = 'CN'
+    let endpoint = BSS_ENDPOINT
+    try {
+      siteType = normalizeOAuthSite(meta.oauthSiteType || (options && options.oauthSite))
+      endpoint = normalizeEndpoint((options && options.endpoint) || meta.endpoint || OAUTH_SITES[siteType].defaultEndpoint)
+    } catch (error) {
+      const message = error instanceof OAuthError ? describeOAuthError(error, secrets) : error.message
+      return usageError(message, secrets)
+    }
+
+    const now = deps.now()
+    const cacheKey = cacheKeyFor('oauth', siteType, endpoint, accessToken)
+    if (deps.cacheTtlMs > 0) {
+      const hit = cache.get(cacheKey)
+      if (hit && now - hit.at < deps.cacheTtlMs) return hit.value
+    }
+
+    let sts
+    try {
+      sts = await readOAuthSts({ siteType, accessToken, deps, stsCache })
+    } catch (error) {
+      return usageError(describeOAuthError(error, secrets, 'exchange'), secrets, error)
+    }
+    secrets.push(sts.accessKeyId, sts.accessKeySecret, sts.securityToken)
+    return readBillingCard({
+      credentials: {
+        accessKeyId: sts.accessKeyId,
+        accessKeySecret: sts.accessKeySecret,
+        securityToken: sts.securityToken,
+      },
+      secrets,
+      user: 'Alibaba Cloud OAuth',
+      endpoint,
+      deps,
+      cache,
+      cacheKey,
+      now,
+    })
+  }
+
+  const accessKeyId = normalizeAccessKeyId(meta.accessKeyId)
+  let accessKeySecret = normalizeSecret(meta.accessKeySecret)
+  if (!accessKeySecret && (!mode || mode === 'billing')) accessKeySecret = normalizeSecret(auth && auth.key)
+  const secrets = [apiKey, accessKeySecret, accessKeyId]
+  if (!accessKeyId || !accessKeySecret) return usageError(MSG_NO_AUTH, secrets)
+
+  let endpoint = BSS_ENDPOINT
+  try {
+    endpoint = normalizeEndpoint((options && options.endpoint) || meta.endpoint)
+  } catch (error) {
+    return usageError(error.message, secrets)
+  }
+
+  const now = deps.now()
+  const cacheKey = cacheKeyFor('access-key', endpoint, accessKeyId, accessKeySecret)
+  return readBillingCard({
+    credentials: { accessKeyId, accessKeySecret },
+    secrets,
+    user: maskAccessKeyId(accessKeyId),
+    endpoint,
+    deps,
+    cache,
+    cacheKey,
+    now,
+  })
 }
 
 const createHooks = ({ options = {}, deps = {} } = {}) => {
@@ -528,8 +838,11 @@ const createHooks = ({ options = {}, deps = {} } = {}) => {
     timeoutMs: deps.timeoutMs ?? TIMEOUT_MS,
     retryDelayMs: deps.retryDelayMs ?? RETRY_DELAY_MS,
     cacheTtlMs: deps.cacheTtlMs ?? CACHE_TTL_MS,
+    loginTimeoutMs: deps.loginTimeoutMs ?? 300_000,
+    oauthPorts: deps.oauthPorts,
   }
   const cache = new Map()
+  const stsCache = new Map()
   return {
     config: makeConfig(options),
     auth: {
@@ -537,7 +850,10 @@ const createHooks = ({ options = {}, deps = {} } = {}) => {
       icon: ICON,
       methods: makeLoginMethods(options, resolvedDeps),
       loader: makeLoader(options),
-      usage: makeUsage(options, resolvedDeps, cache),
+      refreshLead: OAUTH_REFRESH_LEAD_MS,
+      rotating: true,
+      refresh: refreshOAuthCredential(options, resolvedDeps),
+      usage: makeUsage(options, resolvedDeps, cache, stsCache),
     },
     provider: {
       id: ID,
@@ -557,6 +873,7 @@ export const _internal = {
   NPM,
   TIMEOUT_MS,
   CACHE_TTL_MS,
+  OAUTH_REFRESH_LEAD_MS,
   normalizeEndpoint,
   normalizeBaseURL,
   normalizeAccessKeyId,
@@ -570,6 +887,8 @@ export const _internal = {
   formatMoney,
   buildUsage,
   authorize,
+  makeOAuthAuthorize,
+  refreshOAuthCredential,
   makeLoginMethods,
   makeUsage,
   modelAuthFrom,

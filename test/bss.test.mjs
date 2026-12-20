@@ -58,6 +58,21 @@ test('buildSignedUrl includes the expected signature and omits empty params', ()
   assert.equal(url.searchParams.has('Signature'), true)
 })
 
+test('buildSignedUrl includes a temporary SecurityToken when STS credentials are used', () => {
+  const url = new URL(
+    buildSignedUrl({
+      action: 'QueryAccountBalance',
+      accessKeyId: 'STS.KEY',
+      accessKeySecret: TEST_SECRET,
+      securityToken: 'sts-token-value',
+      now: FIXED_NOW,
+      nonce: FIXED_NONCE,
+    }),
+  )
+  assert.equal(url.searchParams.get('SecurityToken'), 'sts-token-value')
+  assert.equal(new URL(url).searchParams.get('SignatureNonce'), FIXED_NONCE)
+})
+
 const jsonResponse = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
