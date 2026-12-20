@@ -1,28 +1,28 @@
 # Bailian Complete for Magpie
 
-`magpie-plugin-bailian` 是 Magpie 的阿里云百炼完整供应商插件，提供三部分能力：
+`magpie-plugin-bailian` 是面向 Magpie 的阿里云百炼完整供应商插件，提供三类能力：
 
 - **对话模型**：用百炼 API Key 从 `/models` 自动获取可用模型，并过滤 embedding、rerank、TTS、ASR、图像和视频生成等非对话模型。
 - **模型推理**：把百炼 OpenAI-compatible 端点注册为 Magpie provider，由 Magpie 直接转发对话请求，不需要本地网关。
-- **余额卡片**：推荐通过阿里云浏览器 OAuth 换取临时 STS 凭据，再调用 BSS OpenAPI；也兼容只读 RAM AccessKey。主指标为可用额度与有效代金券的合计；有有效代金券时按每张券分别显示剩余额度进度条和到期提示。
+- **余额卡片**：推荐通过阿里云浏览器 OAuth 换取临时 STS 凭据，再调用 BSS OpenAPI 查询余额；也兼容只读 RAM AccessKey。主指标为可用额度与有效代金券的合计；有有效代金券时按每张券分别显示剩余额度进度条和到期提示。
 
 插件注册的 provider ID 为 `bailian-billing`，显示名为 `Bailian Complete`。插件不会覆盖或修改用户已有的自定义 `bailian` provider。
 
 ## 登录方式
 
-登录时提供三种方式：
+支持三种登录方式：
 
 1. **Bailian API Key + 阿里云浏览器授权（推荐）**：同时启用模型、推理和余额卡片，不需要创建长期 RAM AccessKey。
 2. **Bailian API Key + RAM AccessKey（手工兼容）**：组织限制 OAuth，或希望使用固定只读凭据时使用。
 3. **Bailian API Key only（仅模型）**：只启用模型和推理，不查询余额。
 
-凭据职责不同：
+各凭据的用途如下：
 
 - **Bailian API Key**：调用百炼 `/models` 和 OpenAI-compatible 推理接口，通常以 `sk-` 开头。
-- **浏览器 OAuth 登录**：只用于换取查询余额和代金券的临时 STS 凭据。OAuth token 不充当百炼 API Key，STS 凭据只保存在内存缓存中，不写入磁盘。
+- **浏览器 OAuth 登录**：只用于换取查询余额和代金券的临时 STS 凭据。OAuth token 不充当百炼 API Key；STS 凭据只保存在内存缓存中，不写入磁盘。
 - **RAM AccessKey ID / Secret（兼容方式）**：只用于查询阿里云账户余额和代金券，不会发给百炼模型接口。
 
-完整登录会在保存前同时校验 `/models`、`QueryAccountBalance` 和 `QueryCashCoupons`。任一接口鉴权或权限校验失败，都不会保存登录。
+完整登录会在保存前同时校验 `/models`、`QueryAccountBalance` 和 `QueryCashCoupons`。只要任一接口鉴权或权限校验失败，就不会保存登录。
 
 浏览器授权复用阿里云 CLI 的公开 `official-cli` OAuth 应用与 PKCE 流程，不依赖本机安装 `aliyun` CLI，也不需要自行创建 OAuth 应用。阿里云官方流程说明见 [配置阿里云 CLI OAuth 凭证](https://help.aliyun.com/zh/cli/oauth-credentials)。
 
@@ -42,17 +42,17 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 
 使用前需完成以下阿里云侧配置：
 
-- 账号尚未安装 `official-cli` 时，由管理员进入 RAM 控制台的“集成管理 > OAuth 应用”，安装官方 CLI 应用。
-- RAM 用户或角色需由管理员加入 `official-cli` 的“允许访问的身份”列表。主账号使用前也需确认账号已安装该应用；SSO 角色按相同方式加入允许访问身份。
-- 登录身份必须具备 `bss:DescribeAcccount` 和 `bss:DescribeCoupons` 权限。RAM 用户请绑定下面的最小只读策略。
+- 若账号尚未安装 `official-cli`，由管理员进入 RAM 控制台的“集成管理 > OAuth 应用”，安装官方 CLI 应用。
+- RAM 用户或角色需由管理员加入 `official-cli` 的“允许访问的身份”列表。主账号也需确认已安装该应用；SSO 角色按相同方式加入允许访问身份。
+- 登录身份必须具备 `bss:DescribeAcccount` 和 `bss:DescribeCoupons` 权限。RAM 用户请绑定下方的最小只读策略。
 
-登录期间，插件会尝试在 `127.0.0.1` 的 `12345`–`12349` 中监听一个可用端口，以 `/cli/callback` 作为回调地址，并使用 PKCE 和随机 `state` 完成授权。本地监听仅在登录期间存在，授权完成、取消或 5 分钟超时后关闭。
+登录期间，插件会尝试在 `127.0.0.1` 的 `12345`–`12349` 中监听一个可用端口，以 `/cli/callback` 作为回调地址，并使用 PKCE 和随机 `state` 完成授权。监听只在登录期间存在，授权完成、取消或 5 分钟超时后关闭。
 
-授权成功后，插件会用 OAuth access token 换取临时 STS 凭据，再用 STS 签名调用 BSS。STS 在内存中缓存至到期前 60 秒，不写入磁盘；OAuth access token 和可轮换的 refresh token 由 Magpie 保存在本地 `plugin-auth.json` 中。服务端返回 refresh token 时，Magpie 会在 access token 到期前自动刷新，不需要重复进行浏览器登录；如果服务端未返回 refresh token，本次登录仍然有效，但 access token 到期后需要重新登录。
+授权成功后，插件会用 OAuth access token 换取临时 STS 凭据，再用 STS 签名调用 BSS。插件只在 STS 距到期超过 60 秒时复用缓存，否则重新换取；STS 不会写入磁盘。OAuth access token 和可轮换的 refresh token 由 Magpie 保存在本地 `plugin-auth.json` 中。服务端返回 refresh token 时，Magpie 会在 access token 到期前自动刷新，不需要重复进行浏览器登录；如果服务端未返回 refresh token，本次登录仍然有效，但 access token 到期后需要重新登录。
 
 ### 只读 RAM AccessKey（兼容方式）
 
-当组织不允许使用 OAuth，或需要使用固定只读凭据时，可使用此兼容方式。不要使用主账号 AccessKey，也不要授予 `AdministratorAccess`。建议新建只读 RAM 用户并授予以下最小自定义策略：
+组织不允许使用 OAuth，或需要使用固定只读凭据时，可使用这种兼容方式。不要使用主账号 AccessKey，也不要授予 `AdministratorAccess`。建议新建只读 RAM 用户并授予以下最小自定义策略：
 
 ```json
 {
@@ -70,9 +70,9 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 }
 ```
 
-`bss:DescribeAcccount` 中的 `Acccount` 应保持原样，不要改成 `DescribeAccount`。这两个 Action 分别对应 `QueryAccountBalance` 和 `QueryCashCoupons`。
+`bss:DescribeAcccount` 是阿里云 BSS 的原始拼写，`Acccount` 不要改成 `DescribeAccount`。这两个 Action 分别对应 `QueryAccountBalance` 和 `QueryCashCoupons`。
 
-只在 OAuth 不适用时才为该 RAM 用户创建 AccessKey，并妥善保存 AccessKey ID 与 AccessKey Secret。只启用模型时不需要任何阿里云余额凭据。
+只在 OAuth 不适用时才为该 RAM 用户创建 AccessKey，并妥善保存 AccessKey ID 与 AccessKey Secret。仅启用模型时不需要阿里云余额凭据。
 
 ## 安装
 
@@ -100,7 +100,7 @@ magpie plugin login bailian-billing
 
 ## 模型与推理
 
-插件请求：
+插件按以下方式请求模型列表：
 
 ```text
 <baseURL>/models?limit=100&after=<last_id>
@@ -118,12 +118,12 @@ magpie plugin login bailian-billing
 
 ## 余额卡片
 
-启用余额功能的登录，其用量卡片只展示余额，不包含本月费用或其他消费统计；消费统计由 Magpie 单独记录。
+启用余额功能后，用量卡片只展示余额，不包含本月费用或其他消费统计；消费统计由 Magpie 单独记录。
 
 卡片以**可用额度 + 有效代金券**为主指标，数据来自：
 
 - **可用额度**：来自 `QueryAccountBalance.AvailableAmount`。
-- **有效代金券**：汇总 `QueryCashCoupons` 中状态为 `Available`、已生效且尚未过期的剩余余额。
+- **有效代金券**：从 `QueryCashCoupons` 中筛选状态为 `Available`、已生效且尚未过期的券，并将其剩余余额计入合计。
 
 插件把两者相加后作为顶层 `balance` 返回，例如可用额度为 `¥1,234.50`、有效代金券为 `¥263.68` 时：
 
@@ -131,7 +131,7 @@ magpie plugin login bailian-billing
 ¥1,498.18
 ```
 
-有有效代金券时，插件会在 `windows` 中为每张有效代金券返回一个独立的 `代金券` 窗口，不再合并：
+有有效代金券时，`windows` 中每张有效代金券各对应一个独立的 `代金券` 窗口：
 
 - 每张券的剩余额度 / 面额
 - 剩余百分比
@@ -139,14 +139,14 @@ magpie plugin login bailian-billing
 
 例如有两张有效代金券，面额分别为 `¥300.00`、`¥80.00`，剩余分别为 `¥200.00`、`¥63.68`，则会显示两条进度条：一条是 `200 / 300 元 · 剩余 66.7%`，另一条是 `63.68 / 80 元 · 剩余 79.6%`，并各自显示到期提示。面额取 `NominalValue`，缺失时以当前余额代替。
 
-顶层 `balance` 仍保留可用额度与所有有效代金券的合计。没有有效代金券时 `windows` 为空，用量页仍可显示 “Balance over time” 曲线；有代金券窗口时，Magpie 不再绘制该余额历史曲线，因为 Magpie 只在 `balance` 非空且 `windows` 为空时记录余额历史。
+顶层 `balance` 仍保留可用额度与所有有效代金券的合计。没有有效代金券时 `windows` 为空，用量页仍可显示 “Balance over time” 曲线；有代金券窗口时，Magpie 当前不会绘制该余额历史曲线，因为 Magpie 只在 `balance` 非空且 `windows` 为空时记录余额历史。
 
 注意：
 
-- 可用额度本身没有统一的“总额”和“已用百分比”，因此只有有效代金券会绘制进度条；没有有效代金券的纯余额卡片不绘制进度条，仅显示余额历史曲线。
-- `QueryCashCoupons` 返回的是整条阿里云账号的代金券，可能包含不适用于百炼的券；每个代金券窗口对应接口返回的一张有效券。
-- 主指标中的“可用额度”仍使用阿里云返回的官方 `AvailableAmount`，插件只在其上加上有效代金券；它不是阿里云官方的“可用余额”字段。
-- 仅模型登录不会显示余额；用量卡片会提示重新登录并使用浏览器授权或只读 RAM AccessKey。
+- 可用额度没有可用的“总额”和“已用百分比”，因此不会单独绘制进度条；没有有效代金券时，卡片只显示余额和历史曲线。
+- `QueryCashCoupons` 返回的是整个阿里云账号的代金券，可能包含不适用于百炼的券；每个代金券窗口对应其中一张有效券。
+- 主指标里的可用额度直接采用 `QueryAccountBalance.AvailableAmount`，插件只在其上叠加有效代金券；不要把它理解为阿里云控制台的“可用余额”口径。
+- 仅模型登录不会显示余额；用量卡片会提示重新登录，并在重新登录时选择浏览器授权或只读 RAM AccessKey。
 
 ## 可选配置
 
@@ -162,13 +162,13 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 https://business.aliyuncs.com/
 ```
 
-可通过插件选项覆盖。以下示例使用中国北京业务空间专属模型域名：
+可通过插件选项覆盖。以下示例使用中国北京业务空间的专属模型域名：
 
 ```powershell
 magpie plugin options github:OOU-YEE/magpie-plugin-bailian '{"baseURL":"https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"}'
 ```
 
-国际站必须同时设置 `oauthSite` 为 `INTL`；该选项控制 OAuth 登录站点和默认 BSS 端点，默认值为 `CN`。国际站示例：
+国际站需将 `oauthSite` 设为 `INTL`；该选项控制 OAuth 登录站点和默认 BSS 端点，默认值为 `CN`。国际站示例：
 
 ```json
 {
@@ -178,7 +178,7 @@ magpie plugin options github:OOU-YEE/magpie-plugin-bailian '{"baseURL":"https://
 }
 ```
 
-若通过其他 spec 安装，请将命令中的 `github:OOU-YEE/magpie-plugin-bailian` 替换为对应安装 spec；也可以在 Magpie 桌面端的插件选项界面填写。`baseURL` 和 `endpoint` 必须是 HTTPS 地址，不能包含用户名、密码、query 或 fragment。切换 `oauthSite` 后必须重新登录；修改 `baseURL` 后也建议重新登录，以同步登录元数据。
+若通过其他 spec 安装，请将命令中的 `github:OOU-YEE/magpie-plugin-bailian` 替换为对应安装 spec；也可以在 Magpie 桌面端的插件选项界面填写。`baseURL` 和 `endpoint` 必须是 HTTPS 地址，不能包含用户名、密码、query 或 fragment。切换 `oauthSite` 后必须重新登录；修改 `baseURL` 后，新配置会用于后续模型请求，重新登录可同步更新登录元数据。
 
 ## 验证
 
@@ -191,20 +191,20 @@ magpie quota bailian-billing
 
 - `magpie providers` 中应出现 `bailian-billing` / `Bailian Complete`。
 - `magpie models` 中应出现动态同步的百炼对话模型，例如 `bailian-billing/qwen-plus`。
-- `magpie quota bailian-billing --json` 中应包含可用额度与有效代金券合计的顶层 `balance`；有有效代金券时 `windows` 中每张有效券各有一个 `代金券` 窗口（含 `used`、`amount`、`limit`、`unit`，有到期时间的券还带 `runsOutAt`、`runsOut`）；无有效代金券时 `windows` 为空。插件通过阿里云账号登录提供用量，Magpie 当前会把外层 `kind` 归为 `subscription`。
-- 没有有效代金券时，用量页连续读取两次后，余额卡片应显示 “Balance over time” 曲线；有有效代金券时，应逐张显示代金券进度条和到期提示。
+- `magpie quota bailian-billing --json` 中应包含可用额度与有效代金券合计的顶层 `balance`；有有效代金券时 `windows` 中每张有效券各有一个 `代金券` 窗口（含 `used`、`amount`、`limit`、`unit`，有到期时间的券还带 `runsOutAt`、`runsOut`）；无有效代金券时 `windows` 为空。当前输出中 `kind` 为 `balance`。
+- 没有有效代金券时，连续成功读取两次后，用量页的余额卡片应显示 “Balance over time” 曲线；有有效代金券时，应逐张显示代金券进度条和到期提示。
 - 可以在 Agent 中选用 `bailian-billing/<model-id>`，或运行 `magpie provider test bailian-billing <model-id>` 检查推理链路。
 
 ## 刷新、缓存与错误处理
 
-- 余额读取成功后会在内存中缓存 60 秒，凭据不同不会共用缓存；不写磁盘缓存。
+- 余额读取成功后会在内存中缓存 60 秒，不同凭据不共用缓存；不写磁盘缓存。
 - 余额查询遇到网络错误、HTTP 429 或 5xx 时自动重试一次，重试时生成新的签名 nonce。
 - OAuth 登录失效、refresh token 被拒绝，或 RAM AccessKey / Secret 被拒绝时，余额卡片会标记登录失效，并提示重新登录。
-- 插件使用 OAuth access token 换取 STS；STS 在内存中缓存至到期前 60 秒，不写入磁盘。
-- OAuth refresh token 在到期前 120 秒由 Magpie 触发轮换；服务端返回新的 refresh token 时，以新值替换旧值。未获得 refresh token 时不执行刷新，access token 到期后提示重新登录。
+- 插件使用 OAuth access token 换取 STS；STS 只在内存中缓存，距到期不足 60 秒时重新换取，不写入磁盘。
+- OAuth access token 到期前 120 秒由 Magpie 触发刷新；服务端返回新的 refresh token 时，以新值替换旧值。未获得 refresh token 时不执行刷新，access token 到期后提示重新登录。
 - RAM 权限不足时会明确提示缺少 `bss:DescribeAcccount` 或 `bss:DescribeCoupons`。
-- 登录失败时，浏览器回调页与 Magpie 提示会附带服务端返回的 HTTP 状态码和错误码（如 `invalid_grant`、`unauthorized_client`、`Forbidden.RAM`），用于区分 OAuth 应用授权、凭据和 BSS 权限问题。
-- 余额查询失败时卡片显示错误；仅有代金券查询失败时，会回退为“可用额度”“现金余额”“有效代金券”三行，并在第三行标出读取失败。
+- 登录失败时，浏览器回调页和 Magpie 提示会尽量附带服务端返回的 HTTP 状态码或错误码（如 `invalid_grant`、`unauthorized_client`、`Forbidden.RAM`），用于区分 OAuth 应用授权、凭据和 BSS 权限问题。
+- 余额查询失败时卡片显示错误；仅代金券查询失败时，会回退为“可用额度”“现金余额”和一条标有读取失败的“有效代金券”提示。
 - 错误信息会移除 API Key、AccessKey、Secret、签名等敏感字段并限制长度。
 
 ## 安全说明
