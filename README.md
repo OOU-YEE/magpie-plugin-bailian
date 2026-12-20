@@ -6,7 +6,7 @@
 - **模型推理**：把百炼 OpenAI-compatible 端点注册为 Magpie provider，由 Magpie 直接转发对话请求，不需要本地网关。
 - **余额卡片**：可选绑定只读 RAM AccessKey，直接调用阿里云 BSS OpenAPI，展示可用额度、现金余额和有效代金券。
 
-插件注册的 provider ID 仍为 `bailian-billing`，显示名为 `Bailian Complete`。这样从 0.1.0 升级时不会丢失原 provider ID；用户已有的自定义 `bailian` provider、API Key 和 Agent 模型引用也不会被修改。
+插件注册的 provider ID 为 `bailian-billing`，显示名为 `Bailian Complete`。插件不会覆盖或修改用户已有的自定义 `bailian` provider。
 
 ## 登录方式
 
@@ -21,13 +21,6 @@
 - **RAM AccessKey ID / Secret**：只用于查询阿里云账户余额和代金券，不会发给百炼模型接口。
 
 完整登录会在保存前同时校验 `/models`、`QueryAccountBalance` 和 `QueryCashCoupons`。任一接口鉴权或权限失败，都不会保存登录。
-
-从 0.1.0 升级后，旧的余额登录记录仍可用于显示余额，但不会自动变成模型登录。需要启用模型时，请先退出再重新登录：
-
-```powershell
-magpie plugin logout bailian-billing
-magpie plugin login bailian-billing
-```
 
 ## 准备凭据
 
@@ -67,19 +60,7 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 
 ## 安装
 
-Magpie 的 `plugin add` 不能直接加载 `.tgz`。离线安装时，请先解压源码 zip 或 tarball，再安装解压目录：
-
-```powershell
-magpie plugin add .\magpie-plugin-bailian
-```
-
-发布到 npm 后可直接安装：
-
-```powershell
-magpie plugin add npm:magpie-plugin-bailian
-```
-
-也可以直接从 GitHub 安装：
+直接从 GitHub 安装：
 
 ```powershell
 magpie plugin add github:OOU-YEE/magpie-plugin-bailian
@@ -111,7 +92,7 @@ magpie plugin login bailian-billing
 
 - `/models` 返回 401 或 403 时，插件会让 Magpie 将该登录标记为失效。
 - 网络错误、429、5xx 或响应异常时，回退到上一次同步到的模型列表，避免已有模型突然消失。
-- 没有模型登录记录，或仍是旧 0.1.0 余额登录时，不会请求 `/models`。
+- 没有模型登录记录时，不会请求 `/models`。
 
 ## 余额卡片
 
