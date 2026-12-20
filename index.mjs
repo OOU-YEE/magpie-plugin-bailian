@@ -263,7 +263,7 @@ export const buildUsage = ({
   now = Date.now(),
 } = {}) => {
   const windows = []
-  const parts = []
+  let main = null
   const currency = balance && balance.currency ? balance.currency : 'CNY'
   const available = balance ? formatMoney(balance.available, currency) : null
   const cash = balance ? formatMoney(balance.cash, currency) : null
@@ -284,17 +284,19 @@ export const buildUsage = ({
       aside: true,
     })
   } else {
-    if (available) parts.push(`可用额度 ${available.text}`)
-    if (cash) parts.push(`现金余额 ${cash.text}`)
-    if (coupons) {
-      const summary = summarizeCoupons(coupons, now)
-      const money = formatMoney(summary.total, currency)
-      if (money) parts.push(`有效代金券 ${money.text}`)
-    }
+    const base = available || cash
+    const summary = coupons ? summarizeCoupons(coupons, now) : null
+    const total = base ? base.balance + (summary ? summary.total : 0) : null
+    main = total === null ? null : formatMoney(total, currency)
   }
 
-  const out = { kind: 'balance', plan: 'Alibaba Cloud · Pay-As-You-Go', windows, signIn: 'kept' }
-  if (parts.length) out.balance = parts.join(' · ')
+  const out = {
+    kind: 'balance',
+    plan: 'Alibaba Cloud · Pay-As-You-Go',
+    windows: couponError ? windows : [],
+    signIn: 'kept',
+  }
+  if (!couponError && main) out.balance = main.text
   const label = text(user)
   if (label) out.user = label
   return out

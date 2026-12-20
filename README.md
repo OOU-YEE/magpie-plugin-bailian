@@ -4,7 +4,7 @@
 
 - **对话模型**：用百炼 API Key 从 `/models` 自动获取可用模型，并过滤 embedding、rerank、TTS、ASR、图像和视频生成等非对话模型。
 - **模型推理**：把百炼 OpenAI-compatible 端点注册为 Magpie provider，由 Magpie 直接转发对话请求，不需要本地网关。
-- **余额卡片**：推荐通过阿里云浏览器 OAuth 换取临时 STS 凭据，再调用 BSS OpenAPI；也兼容只读 RAM AccessKey。展示可用额度、现金余额和有效代金券。
+- **余额卡片**：推荐通过阿里云浏览器 OAuth 换取临时 STS 凭据，再调用 BSS OpenAPI；也兼容只读 RAM AccessKey。主指标为可用额度与有效代金券的合计，并显示余额历史曲线。
 
 插件注册的 provider ID 为 `bailian-billing`，显示名为 `Bailian Complete`。插件不会覆盖或修改用户已有的自定义 `bailian` provider。
 
@@ -114,26 +114,24 @@ magpie plugin login bailian-billing
 
 启用余额功能的登录，其用量卡片只展示余额，不包含本月费用或其他消费统计；消费统计由 Magpie 单独记录。
 
-卡片展示三类余额：
+卡片以**可用额度 + 有效代金券**为主指标，数据来自：
 
 - **可用额度**：来自 `QueryAccountBalance.AvailableAmount`。
-- **现金余额**：来自 `QueryAccountBalance.AvailableCashAmount`。
 - **有效代金券**：汇总 `QueryCashCoupons` 中状态为 `Available`、已生效且尚未过期的剩余余额。
 
-插件把三类余额组成顶层 `balance` 文本返回，例如：
+插件把两者相加后作为顶层 `balance` 返回，例如可用额度为 `¥1,234.50`、有效代金券为 `¥263.68` 时：
 
 ```text
-可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68
+¥1,498.18
 ```
 
-Magpie 会将此响应识别为余额卡片并记录历史。至少读取两次后，用量页会显示 “Balance over time” 曲线；曲线以第一项“可用额度”为数值。当前卡片只展示三类余额的汇总，不展开单张代金券或最近到期批次。
+Magpie 只把单个顶层金额识别为一条余额历史，因此成功读取后返回空的 `windows`，让用量页显示 “Balance over time” 曲线。至少读取两次后，曲线会记录这个合计值的变化。当前卡片不展开单张代金券或最近到期批次。
 
 注意：
 
-- 现金余额和代金券不会相加，避免把两种口径混成一个数。
 - 余额没有统一的“总额”和“已用百分比”，因此 Magpie 对纯余额卡片不绘制进度条，仅绘制余额历史曲线。
 - `QueryCashCoupons` 返回的是整条阿里云账号的代金券，可能包含不适用于百炼的券。
-- “可用额度”是阿里云返回的官方字段，插件不会自行用现金余额和代金券重新计算它。
+- 主指标中的“可用额度”仍使用阿里云返回的官方 `AvailableAmount`，插件只在其上加上有效代金券；它不是阿里云官方的“可用余额”字段。
 - 仅模型登录不会显示余额；用量卡片会提示重新登录并使用浏览器授权或只读 RAM AccessKey。
 
 ## 可选配置
@@ -179,7 +177,7 @@ magpie quota bailian-billing
 
 - `magpie providers` 中应出现 `bailian-billing` / `Bailian Complete`。
 - `magpie models` 中应出现动态同步的百炼对话模型，例如 `bailian-billing/qwen-plus`。
-- `magpie quota bailian-billing --json` 中应包含 `kind: "balance"`、三类余额组成的顶层 `balance`，以及空的 `windows`（仅模型登录除外）。
+- `magpie quota bailian-billing --json` 中应包含 `kind: "balance"`、可用额度与有效代金券合计的顶层 `balance`，以及空的 `windows`（仅模型登录和代金券读取失败除外）。
 - 用量页连续读取两次后，余额卡片应显示 “Balance over time” 曲线。
 - 可以在 Agent 中选用 `bailian-billing/<model-id>`，或运行 `magpie provider test bailian-billing <model-id>` 检查推理链路。
 

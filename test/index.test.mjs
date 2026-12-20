@@ -109,7 +109,7 @@ test('maskAccessKeyId and scrub never expose an AccessKey, Secret, or API Key', 
   assert.match(scrubbed, /\[redacted\]/)
 })
 
-test('buildUsage returns balance-only cards so Magpie can draw the balance history', () => {
+test('buildUsage returns one combined balance so Magpie can draw the balance history', () => {
   const usage = _internal.buildUsage({
     balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
     coupons: [
@@ -134,7 +134,17 @@ test('buildUsage returns balance-only cards so Magpie can draw the balance histo
   assert.equal(usage.signIn, 'kept')
   assert.equal(usage.kind, 'balance')
   assert.deepEqual(usage.windows, [])
-  assert.equal(usage.balance, '可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68')
+  assert.equal(usage.balance, '¥1,498.18')
+})
+
+test('buildUsage uses available amount when there are no valid coupons', () => {
+  const usage = _internal.buildUsage({
+    balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
+    coupons: [],
+    now: FIXED_NOW,
+  })
+  assert.equal(usage.balance, '¥1,234.50')
+  assert.deepEqual(usage.windows, [])
 })
 
 test('buildUsage falls back to aside rows when coupon lookup fails', () => {
@@ -399,7 +409,7 @@ test('usage uses full RAM credentials and masks the AccessKey ID', async () => {
   }))
   assert.equal(result.kind, 'balance')
   assert.deepEqual(result.windows, [])
-  assert.equal(result.balance, '可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68')
+  assert.equal(result.balance, '¥1,498.18')
   assert.equal(result.user, 'LTAI****1234')
   assert.equal(result.signIn, 'kept')
   assert.deepEqual(calls.map((call) => call.action).sort(), ['QueryAccountBalance', 'QueryCashCoupons'])
@@ -428,7 +438,7 @@ test('model-only and legacy usage records choose the right credential mode', asy
   }))
   assert.equal(result.kind, 'balance')
   assert.deepEqual(result.windows, [])
-  assert.match(result.balance, /可用额度 ¥1,234\.50/)
+  assert.equal(result.balance, '¥1,498.18')
   assert.equal(legacy.calls.length, 2)
 })
 
@@ -723,7 +733,7 @@ test('OAuth usage exchanges a temporary STS token, reuses it, and builds the bal
 
   const first = await usage(getAuth)
   assert.equal(first.kind, 'balance')
-  assert.equal(first.balance, '可用额度 ¥1,234.50 · 现金余额 ¥234.50 · 有效代金券 ¥263.68')
+  assert.equal(first.balance, '¥1,498.18')
   assert.equal(first.user, 'Alibaba Cloud OAuth')
   assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
   const billing = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
