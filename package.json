@@ -1,14 +1,14 @@
 {
-  "name": "magpie-plugin-bailian-billing",
+  "name": "magpie-plugin-bailian",
   "version": "0.2.0",
   "description": "Magpie provider plugin for Alibaba Cloud Bailian: live chat models, OpenAI-compatible inference, and read-only BSS balance cards.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OOU-YEE/bailian-api-magpie.git"
+    "url": "git+https://github.com/OOU-YEE/magpie-plugin-bailian.git"
   },
-  "homepage": "https://github.com/OOU-YEE/bailian-api-magpie#readme",
+  "homepage": "https://github.com/OOU-YEE/magpie-plugin-bailian#readme",
   "bugs": {
-    "url": "https://github.com/OOU-YEE/bailian-api-magpie/issues"
+    "url": "https://github.com/OOU-YEE/magpie-plugin-bailian/issues"
   },
   "type": "module",
   "main": "./opencode.mjs",

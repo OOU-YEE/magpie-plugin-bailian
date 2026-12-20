@@ -1,6 +1,6 @@
 # Bailian Complete for Magpie
 
-`magpie-plugin-bailian-billing` 是 Magpie 的阿里云百炼完整供应商插件，提供三部分能力：
+`magpie-plugin-bailian` 是 Magpie 的阿里云百炼完整供应商插件，提供三部分能力：
 
 - **对话模型**：用百炼 API Key 从 `/models` 自动获取可用模型，并过滤 embedding、rerank、TTS、ASR、图像和视频生成等非对话模型。
 - **模型推理**：把百炼 OpenAI-compatible 端点注册为 Magpie provider，由 Magpie 直接转发对话请求，不需要本地网关。
@@ -70,19 +70,19 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 Magpie 的 `plugin add` 不能直接加载 `.tgz`。离线安装时，请先解压源码 zip 或 tarball，再安装解压目录：
 
 ```powershell
-magpie plugin add .\magpie-plugin-bailian-billing
+magpie plugin add .\magpie-plugin-bailian
 ```
 
 发布到 npm 后可直接安装：
 
 ```powershell
-magpie plugin add npm:magpie-plugin-bailian-billing
+magpie plugin add npm:magpie-plugin-bailian
 ```
 
 也可以直接从 GitHub 安装：
 
 ```powershell
-magpie plugin add github:OOU-YEE/bailian-api-magpie
+magpie plugin add github:OOU-YEE/magpie-plugin-bailian
 ```
 
 安装后登录：
@@ -145,7 +145,7 @@ https://business.aliyuncs.com/
 可通过插件选项覆盖。示例：中国北京业务空间专属模型域名。
 
 ```powershell
-magpie plugin options .\magpie-plugin-bailian-billing '{"baseURL":"https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"}'
+magpie plugin options .\magpie-plugin-bailian '{"baseURL":"https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"}'
 ```
 
 国际站模型和 BSS 端点示例：

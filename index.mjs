@@ -21,7 +21,7 @@ import {
 
 const ID = 'bailian-billing'
 const DISPLAY_NAME = 'Bailian Complete'
-const SOURCE = `magpie-plugin-bailian-billing/${pkg.version}`
+const SOURCE = `magpie-plugin-bailian/${pkg.version}`
 const TIMEOUT_MS = 20_000
 const CACHE_TTL_MS = 60_000
 const RETRY_DELAY_MS = 250
