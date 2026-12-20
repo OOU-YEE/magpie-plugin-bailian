@@ -476,7 +476,7 @@ const makeOAuthFetch = (overrides = {}) => {
         }
         return jsonResponse({
           access_token: overrides.accessToken || OAUTH_ACCESS,
-          refresh_token: overrides.refreshToken || OAUTH_REFRESH,
+          refresh_token: overrides.refreshToken === undefined ? OAUTH_REFRESH : overrides.refreshToken,
           expires_in: 3600,
           token_type: 'Bearer',
         })
@@ -542,6 +542,28 @@ test('browser OAuth sign-in exchanges PKCE, STS, model access, and billing befor
   const billingCalls = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
   assert.equal(billingCalls.length, 2)
   assert.ok(billingCalls.every((call) => call.parsed.searchParams.get('SecurityToken') === STS_TOKEN))
+})
+
+test('browser OAuth sign-in succeeds when Alibaba omits the refresh token', async () => {
+  const oauth = makeOAuthFetch({ refreshToken: '' })
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(oauth.fetchImpl, { oauthPorts: [0], loginTimeoutMs: 5_000 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY })
+  const authorizeUrl = new URL(flow.url)
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+
+  const callbackResponse = await fetch(
+    redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state),
+  )
+  assert.equal(callbackResponse.status, 200)
+  const result = await flow.callback()
+  assert.equal(result.type, 'success')
+  assert.equal(result.access, OAUTH_ACCESS)
+  assert.equal('refresh' in result, false)
+  assert.equal(result.metadata.mode, 'oauth')
 })
 
 test('OAuth refresh hook returns the rotated token pair for Magpie to persist', async () => {

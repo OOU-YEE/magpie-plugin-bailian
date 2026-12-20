@@ -188,13 +188,13 @@ const requestJson = async ({
   return body
 }
 
-const parseTokens = (body, now, stage, requireRefresh) => {
+const parseTokens = (body, now, stage) => {
   const accessToken = text(body.access_token)
   const refreshToken = text(body.refresh_token)
   const expiresInValue = Number(body.expires_in)
   const expiresIn = Number.isFinite(expiresInValue) && expiresInValue > 0 ? expiresInValue : 3600
-  if (!accessToken || (requireRefresh && !refreshToken)) {
-    throw new OAuthError('Alibaba Cloud OAuth returned an incomplete token pair', {
+  if (!accessToken) {
+    throw new OAuthError('Alibaba Cloud OAuth token response has no access_token', {
       kind: 'invalid',
       stage,
     })
@@ -252,7 +252,7 @@ export const exchangeAuthorizationCode = async ({
     timeoutMs,
     stage: 'token',
   })
-  return parseTokens(body, now, 'token', true)
+  return parseTokens(body, now, 'token')
 }
 
 export const refreshOAuthToken = async ({
@@ -283,7 +283,7 @@ export const refreshOAuthToken = async ({
     timeoutMs,
     stage: 'refresh',
   })
-  return parseTokens(body, now, 'refresh', false)
+  return parseTokens(body, now, 'refresh')
 }
 
 export const exchangeOAuthForSts = async ({
@@ -320,14 +320,33 @@ export const exchangeOAuthForSts = async ({
   const accessKeyId = text(body.accessKeyId)
   const accessKeySecret = text(body.accessKeySecret)
   const securityToken = text(body.securityToken)
-  const expiration = Date.parse(text(body.expiration))
-  if (!accessKeyId || !accessKeySecret || !securityToken || !Number.isFinite(expiration)) {
-    throw new OAuthError('Alibaba Cloud OAuth returned incomplete temporary credentials', {
-      kind: 'invalid',
-      stage: 'exchange',
-    })
+  const expiration = parseExpiration(body.expiration)
+  const missing = []
+  if (!accessKeyId) missing.push('accessKeyId')
+  if (!accessKeySecret) missing.push('accessKeySecret')
+  if (!securityToken) missing.push('securityToken')
+  if (!Number.isFinite(expiration)) missing.push('expiration')
+  if (missing.length) {
+    throw new OAuthError(
+      `Alibaba Cloud OAuth returned incomplete temporary credentials (missing: ${missing.join(', ')})`,
+      {
+        kind: 'invalid',
+        stage: 'exchange',
+      },
+    )
   }
   return { accessKeyId, accessKeySecret, securityToken, expiration }
+}
+
+const parseExpiration = (value) => {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return NaN
+    return value < 1e11 ? value * 1000 : value
+  }
+  const raw = text(value)
+  if (!raw) return NaN
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return parseExpiration(Number(raw))
+  return Date.parse(raw)
 }
 
 const escapeHtml = (value) =>

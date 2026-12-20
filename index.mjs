@@ -155,9 +155,10 @@ const bssErrorDetail = (error) =>
 
 const oauthErrorDetail = (error) =>
   errorDetail([
+    error.stage,
     error.httpStatus ? `HTTP ${error.httpStatus}` : '',
     error.oauthCode,
-    error.kind === 'network' ? '' : error.description,
+    error.kind === 'network' ? '' : error.description || (error.kind === 'invalid' ? error.message : ''),
   ])
 
 const modelsErrorDetail = (error) =>
@@ -494,10 +495,9 @@ const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
         })
         if (billingError) return { type: 'failed', error: billingError }
 
-        return {
+        const credential = {
           type: 'success',
           access: tokens.accessToken,
-          refresh: tokens.refreshToken,
           expires: tokens.expiresAt,
           metadata: {
             mode: 'oauth',
@@ -507,6 +507,8 @@ const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
             oauthSiteType: siteType,
           },
         }
+        if (tokens.refreshToken) credential.refresh = tokens.refreshToken
+        return credential
       },
     })
   } catch (error) {

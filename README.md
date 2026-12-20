@@ -48,7 +48,7 @@ https://dashscope.aliyuncs.com/compatible-mode/v1
 
 登录期间，插件会尝试在 `127.0.0.1` 的 `12345`–`12349` 中监听一个可用端口，以 `/cli/callback` 作为回调地址，并使用 PKCE 和随机 `state` 完成授权。本地监听仅在登录期间存在，授权完成、取消或 5 分钟超时后关闭。
 
-授权成功后，插件会用 OAuth access token 换取临时 STS 凭据，再用 STS 签名调用 BSS。STS 在内存中缓存至到期前 60 秒，不写入磁盘；OAuth access token 和可轮换的 refresh token 由 Magpie 保存在本地 `plugin-auth.json` 中。Magpie 会在 token 到期前触发刷新，不需要重复进行浏览器登录。
+授权成功后，插件会用 OAuth access token 换取临时 STS 凭据，再用 STS 签名调用 BSS。STS 在内存中缓存至到期前 60 秒，不写入磁盘；OAuth access token 和可轮换的 refresh token 由 Magpie 保存在本地 `plugin-auth.json` 中。服务端返回 refresh token 时，Magpie 会在 access token 到期前自动刷新，不需要重复进行浏览器登录；如果服务端未返回 refresh token，本次登录仍然有效，但 access token 到期后需要重新登录。
 
 ### 只读 RAM AccessKey（兼容方式）
 
@@ -189,7 +189,7 @@ magpie quota bailian-billing
 - 余额查询遇到网络错误、HTTP 429 或 5xx 时自动重试一次，重试时生成新的签名 nonce。
 - OAuth 登录失效、refresh token 被拒绝，或 RAM AccessKey / Secret 被拒绝时，余额卡片会标记登录失效，并提示重新登录。
 - 插件使用 OAuth access token 换取 STS；STS 在内存中缓存至到期前 60 秒，不写入磁盘。
-- OAuth refresh token 在到期前 120 秒由 Magpie 触发轮换；服务端返回新的 refresh token 时，以新值替换旧值。
+- OAuth refresh token 在到期前 120 秒由 Magpie 触发轮换；服务端返回新的 refresh token 时，以新值替换旧值。未获得 refresh token 时不执行刷新，access token 到期后提示重新登录。
 - RAM 权限不足时会明确提示缺少 `bss:DescribeAcccount` 或 `bss:DescribeCoupons`。
 - 登录失败时，浏览器回调页与 Magpie 提示会附带服务端返回的 HTTP 状态码和错误码（如 `invalid_grant`、`unauthorized_client`、`Forbidden.RAM`），用于区分 OAuth 应用授权、凭据和 BSS 权限问题。
 - 余额查询失败时卡片显示错误；仅有代金券查询失败时，会回退为“可用额度”“现金余额”“有效代金券”三行，并在第三行标出读取失败。

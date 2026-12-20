@@ -102,6 +102,24 @@ test('authorization code exchange sends PKCE and returns a rotating token pair',
   assert.equal(tokens.expiresAt, NOW + 3_600_000)
 })
 
+test('authorization code exchange accepts a token response without refresh_token', async () => {
+  const tokens = await exchangeAuthorizationCode({
+    code: 'auth-code',
+    codeVerifier: 'verifier-value',
+    redirectUri: 'http://127.0.0.1:12345/cli/callback',
+    fetchImpl: async () =>
+      jsonResponse({
+        access_token: 'access-only',
+        expires_in: '3600',
+        token_type: 'Bearer',
+      }),
+    now: NOW,
+  })
+  assert.equal(tokens.accessToken, 'access-only')
+  assert.equal(tokens.refreshToken, '')
+  assert.equal(tokens.expiresAt, NOW + 3_600_000)
+})
+
 test('refresh rotates the token pair and classifies invalid_grant as expired', async () => {
   const refreshed = await refreshOAuthToken({
     refreshToken: 'refresh-old',
@@ -158,6 +176,41 @@ test('OAuth access token exchanges for temporary STS credentials', async () => {
     securityToken: 'sts-token',
     expiration: Date.parse('2026-12-20T13:00:00Z'),
   })
+})
+
+test('OAuth STS exchange accepts numeric expiration and names missing credential fields', async () => {
+  const expirationSeconds = Math.floor(NOW / 1000) + 3600
+  const sts = await exchangeOAuthForSts({
+    accessToken: 'oauth-access',
+    fetchImpl: async () =>
+      jsonResponse({
+        accessKeyId: 'STS.KEY',
+        accessKeySecret: 'sts-secret',
+        securityToken: 'sts-token',
+        expiration: expirationSeconds,
+      }),
+  })
+  assert.equal(sts.expiration, expirationSeconds * 1000)
+
+  await assert.rejects(
+    () =>
+      exchangeOAuthForSts({
+        accessToken: 'oauth-access',
+        fetchImpl: async () =>
+          jsonResponse({
+            accessKeyId: 'STS.KEY',
+            securityToken: 'sts-token',
+          }),
+      }),
+    (error) => {
+      assert.ok(error instanceof OAuthError)
+      assert.equal(error.kind, 'invalid')
+      assert.equal(error.stage, 'exchange')
+      assert.match(error.message, /accessKeySecret/)
+      assert.match(error.message, /expiration/)
+      return true
+    },
+  )
 })
 
 test('local OAuth callback rejects a wrong state and completes only the matching request', async () => {
