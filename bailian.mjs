@@ -17,6 +17,7 @@ export class BailianModelsError extends Error {
     this.kind = options.kind || 'invalid'
     this.status = Number.isFinite(options.status) ? options.status : 0
     this.code = options.code || ''
+    this.detail = options.detail || ''
   }
 }
 
@@ -55,7 +56,15 @@ const requestModelsPage = async ({
   source = '',
 }) => {
   const key = text(apiKey)
+    .replace(/^bearer\s+/i, '')
+    .replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, '')
   if (!key) throw new BailianModelsError('Bailian API Key is required', { kind: 'auth', code: 'MissingApiKey' })
+  if (/[^\x21-\x7E]/.test(key)) {
+    throw new BailianModelsError('Bailian API Key contains invalid characters', {
+      kind: 'auth',
+      code: 'InvalidApiKeyCharacters',
+    })
+  }
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch is not available')
   const base = normalizeBaseURL(baseURL)
   const query = new URLSearchParams()
@@ -72,10 +81,19 @@ const requestModelsPage = async ({
     timeout = timeoutSignal(timeoutMs)
     response = await fetchImpl(url, { method: 'GET', headers, signal: timeout.signal })
     raw = await response.text()
-  } catch {
+  } catch (error) {
+    const cause = error && error.cause
+    const detail = [
+      error && error.message,
+      cause && (cause.code || cause.message) ? [cause.code, cause.message].filter(Boolean).join(' ') : '',
+    ]
+      .filter(Boolean)
+      .join('; ')
+      .slice(0, 200)
     throw new BailianModelsError('Could not reach Bailian to read models', {
       kind: 'network',
-      code: 'NetworkError',
+      code: (error && error.name) || 'NetworkError',
+      detail,
     })
   } finally {
     if (timeout && typeof timeout.dispose === 'function') timeout.dispose()

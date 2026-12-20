@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-bailian",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Magpie provider plugin for Alibaba Cloud Bailian: live chat models, OpenAI-compatible inference, and read-only BSS balance cards through browser OAuth or a RAM AccessKey.",
   "repository": {
     "type": "git",

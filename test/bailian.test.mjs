@@ -205,11 +205,26 @@ test('models requests classify network errors and unreadable responses', async (
     () =>
       fetchBailianModels(API_KEY, {
         fetchImpl: async () => {
-          throw new Error('ECONNRESET')
+          throw new TypeError("Header 'Authorization' has invalid value undefined")
         },
         timeoutMs: 1000,
       }),
-    (error) => error.kind === 'network',
+    (error) => {
+      assert.equal(error.kind, 'network')
+      assert.equal(error.code, 'TypeError')
+      assert.match(error.detail, /Authorization/)
+      return true
+    },
+  )
+  await assert.rejects(
+    () =>
+      fetchBailianModels('sk-测试key', {
+        fetchImpl: async () => {
+          throw new Error('should not fetch')
+        },
+        timeoutMs: 1000,
+      }),
+    (error) => error.kind === 'auth' && error.code === 'InvalidApiKeyCharacters',
   )
   await assert.rejects(
     () =>

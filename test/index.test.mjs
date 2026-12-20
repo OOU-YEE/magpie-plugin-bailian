@@ -323,6 +323,21 @@ test('authorize reports API Key, BSS permission, and BSS auth failures safely', 
   assert.equal(badSignature.error.includes(SECRET), false)
 })
 
+test('invalid API Key characters fail clearly without any network request', async () => {
+  let called = false
+  const fetchImpl = async () => {
+    called = true
+    throw new Error('unexpected network request')
+  }
+  const authorizer = _internal.makeOAuthAuthorize({}, deps(fetchImpl, { oauthPorts: [0] }))
+  const result = await authorizer({ apiKey: 'sk-测试key' })
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /invalid or invisible characters|无效或不可见字符/)
+  assert.equal(called, false)
+
+  assert.equal(_internal.normalizeApiKey('  Bearer sk-abc\u200B def \n'), 'sk-abcdef')
+})
+
 test('loader returns the selected baseURL and API Key only for migrated logins', async () => {
   const full = async () => ({
     key: API_KEY,

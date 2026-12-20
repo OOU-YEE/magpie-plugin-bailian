@@ -48,7 +48,10 @@ const round2 = (value) => Math.round((value + Number.EPSILON) * 100) / 100
 
 const normalizeAccessKeyId = (value) => text(value)
 const normalizeSecret = (value) => text(value)
-const normalizeApiKey = (value) => text(value).replace(/^bearer\s+/i, '')
+const normalizeApiKey = (value) =>
+  text(value)
+    .replace(/^bearer\s+/i, '')
+    .replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, '')
 
 export const normalizeEndpoint = (value) => {
   const raw = text(value) || BSS_ENDPOINT
@@ -138,6 +141,9 @@ const MSG_API_NETWORK =
 const MSG_API_INVALID =
   'Bailian /models returned an unreadable response. Check baseURL and try again. · 百炼 /models 返回了无法解析的响应，请检查 baseURL 后重试。'
 
+const MSG_API_KEY_CHARS =
+  'The Bailian API Key contains invalid or invisible characters. Copy the key again from the Bailian console. · 百炼 API Key 含无效或不可见字符，请从百炼控制台重新复制。'
+
 const msgServer = (status) =>
   `Alibaba Cloud BSS returned HTTP ${status || '5xx'}. Try again later. · 阿里云 BSS 返回 HTTP ${status || '5xx'}，请稍后重试。`
 
@@ -162,7 +168,11 @@ const oauthErrorDetail = (error) =>
   ])
 
 const modelsErrorDetail = (error) =>
-  errorDetail([error.status ? `HTTP ${error.status}` : '', error.code])
+  errorDetail([
+    error.status ? `HTTP ${error.status}` : '',
+    error.code,
+    error.kind === 'network' ? error.detail : '',
+  ])
 
 const describeBssError = (error, secrets = []) => {
   if (error instanceof BssError) {
@@ -200,6 +210,9 @@ const describeOAuthError = (error, secrets = [], stage = 'login') => {
 
 const describeModelsError = (error, secrets = []) => {
   if (error instanceof BailianModelsError) {
+    if (error.kind === 'auth' && error.code === 'InvalidApiKeyCharacters') {
+      return boundedError(MSG_API_KEY_CHARS, secrets)
+    }
     if (error.kind === 'auth') return boundedError(MSG_API_AUTH + modelsErrorDetail(error), secrets)
     if (error.kind === 'permission') return boundedError(MSG_API_PERMISSION + modelsErrorDetail(error), secrets)
     if (error.kind === 'network') return boundedError(MSG_API_NETWORK + modelsErrorDetail(error), secrets)
@@ -352,6 +365,7 @@ const authorize = async (inputs, options, deps, { billing = true } = {}) => {
   const failed = (message) => ({ type: 'failed', error: boundedError(message, secrets) })
 
   if (!apiKey) return failed('Bailian API Key is required. · 缺少百炼 API Key。')
+  if (/[^\x21-\x7E]/.test(apiKey)) return failed(MSG_API_KEY_CHARS)
 
   let baseURL = DEFAULT_BASE_URL
   try {
@@ -429,6 +443,9 @@ const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
   const secrets = [apiKey]
   if (!apiKey) {
     return { type: 'failed', error: boundedError('Bailian API Key is required. · 缺少百炼 API Key。', secrets) }
+  }
+  if (/[^\x21-\x7E]/.test(apiKey)) {
+    return { type: 'failed', error: boundedError(MSG_API_KEY_CHARS, secrets) }
   }
 
   let baseURL = DEFAULT_BASE_URL
