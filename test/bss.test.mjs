@@ -6,6 +6,7 @@ import {
   buildSignedUrl,
   callBss,
   canonicalize,
+  classifyCoupon,
   normalizeCoupons,
   percentEncode,
   queryAccountBalance,
@@ -13,11 +14,56 @@ import {
   signBss,
   summarizeCoupons,
 } from '../bss.mjs'
+import { COUPON_RULES, COUPON_RULES_VERSION } from '../coupon-rules.mjs'
 
 const FIXED_NOW = Date.parse('2026-12-20T09:00:00Z')
 const FIXED_NONCE = 'fixednonce123'
 const TEST_AK = 'LTAI_TEST_AK'
 const TEST_SECRET = 'TEST_SECRET'
+
+const makeCoupon = (overrides = {}) => ({
+  amount: 100,
+  nominal: 100,
+  status: 'Available',
+  effective: FIXED_NOW - 86_400_000,
+  expiry: FIXED_NOW + 30 * 86_400_000,
+  applicableProducts: '通用',
+  applicableScenarios: '阿里云按量付费账单',
+  ...overrides,
+})
+
+const observedStudentCoupon = makeCoupon({
+  amount: 263.68,
+  nominal: 300,
+  status: 'Available',
+  effective: Date.parse('2026-11-27T05:00:00Z'),
+  expiry: Date.parse('2027-11-27T05:00:00Z'),
+  granted: Date.parse('2026-11-27T05:22:10Z'),
+  applicableProducts: '通用（不适用商品名单除外）',
+  applicableScenarios:
+    '其他,阿里云新购,阿里云续费,阿里云升级,阿里云试用转正,万网购买,万网增加空间,万网续费,万网试用转正,万网升级,阿里云按量付费账单,万网域名转入,阿里云降级,阿里云扩容',
+  description: '阿里云云工开物学生专属代金券',
+})
+
+const studentRules = {
+  version: 99,
+  rules: [
+    {
+      id: 'student-test',
+      enabled: true,
+      category: 'bailian',
+      confidence: 'verified',
+      student: true,
+      match: {
+        productsAny: ['通用', '百炼'],
+        scenariosAny: ['按量付费'],
+        descriptionAny: ['云工开物'],
+      },
+      reason: '测试用已验证学生券规则',
+    },
+    ...COUPON_RULES.rules,
+  ],
+}
 
 test('signature matches the existing Python balance-bridge implementation', () => {
   const params = {
@@ -149,24 +195,236 @@ test('queryCashCoupons normalizes all official coupon fields', async () => {
   assert.equal(coupons[1].status, 'Expired')
 })
 
-test('summarizeCoupons excludes expired, future, cancelled, and zero-value coupons', () => {
-  const now = Date.parse('2026-12-20T12:00:00Z')
+test('classifyCoupon verifies generic or Bailian pay-as-you-go coupons', () => {
+  for (const [applicableProducts, applicableScenarios] of [
+    ['通用', '阿里云按量付费账单'],
+    ['通用（不适用商品名单除外）', '阿里云按量付费账单'],
+    ['百炼大模型推理', '阿里云按量付费账单'],
+    ['General', 'Pay-as-you-go bills'],
+  ]) {
+    const result = classifyCoupon(
+      makeCoupon({ applicableProducts, applicableScenarios }),
+      COUPON_RULES,
+      FIXED_NOW,
+    )
+    assert.equal(result.category, 'bailian')
+    assert.equal(result.confidence, 'verified')
+    assert.equal(result.active, true)
+    assert.equal(result.student, false)
+    assert.equal(result.ruleId, 'aliyun-generic-or-bailian-payg')
+    assert.equal(result.ruleVersion, COUPON_RULES_VERSION)
+  }
+})
+
+test('classifyCoupon marks other-product coupons as not_bailian', () => {
+  const result = classifyCoupon(
+    makeCoupon({ applicableProducts: '云服务器 ECS', applicableScenarios: '阿里云按量付费账单' }),
+    COUPON_RULES,
+    FIXED_NOW,
+  )
+  assert.equal(result.category, 'not_bailian')
+  assert.equal(result.confidence, 'verified')
+  assert.equal(result.active, true)
+  assert.equal(result.ruleId, 'aliyun-other-products')
+
+  const generalPurposeNas = classifyCoupon(
+    makeCoupon({ applicableProducts: '通用型NAS', applicableScenarios: '阿里云按量付费账单' }),
+    COUPON_RULES,
+    FIXED_NOW,
+  )
+  assert.equal(generalPurposeNas.category, 'not_bailian')
+})
+
+test('classifyCoupon keeps missing or insufficient applicability as unknown', () => {
+  const missingProducts = classifyCoupon(
+    makeCoupon({ applicableProducts: '' }),
+    COUPON_RULES,
+    FIXED_NOW,
+  )
+  assert.equal(missingProducts.category, 'unknown')
+  assert.equal(missingProducts.confidence, 'unverified')
+  assert.equal(missingProducts.active, true)
+  assert.match(missingProducts.reason, /ApplicableProducts/)
+
+  const missingScenarios = classifyCoupon(
+    makeCoupon({ applicableScenarios: '' }),
+    COUPON_RULES,
+    FIXED_NOW,
+  )
+  assert.equal(missingScenarios.category, 'unknown')
+  assert.equal(missingScenarios.active, true)
+  assert.match(missingScenarios.reason, /ApplicableScenarios/)
+
+  const newPurchaseOnly = classifyCoupon(
+    makeCoupon({ applicableProducts: '通用', applicableScenarios: '阿里云新购' }),
+    COUPON_RULES,
+    FIXED_NOW,
+  )
+  assert.equal(newPurchaseOnly.category, 'unknown')
+  assert.equal(newPurchaseOnly.active, true)
+
+  const restrictedGenericNewPurchase = classifyCoupon(
+    makeCoupon({
+      applicableProducts: '通用（不适用商品名单除外）',
+      applicableScenarios: '阿里云新购',
+    }),
+    COUPON_RULES,
+    FIXED_NOW,
+  )
+  assert.equal(restrictedGenericNewPurchase.category, 'unknown')
+  assert.equal(restrictedGenericNewPurchase.active, true)
+})
+
+test('classifyCoupon verifies the observed student 300 coupon from BSS fields', () => {
+  const result = classifyCoupon(observedStudentCoupon, COUPON_RULES, FIXED_NOW)
+  assert.equal(result.category, 'bailian')
+  assert.equal(result.confidence, 'verified')
+  assert.equal(result.active, true)
+  assert.equal(result.student, true)
+  assert.equal(result.ruleId, 'student-300-bailian')
+  assert.equal(result.ruleVersion, COUPON_RULES_VERSION)
+})
+
+test('student rule requires the coupon to be granted inside the official campaign window', () => {
+  for (const granted of [null, Date.parse('2027-04-01T00:00:00Z')]) {
+    const result = classifyCoupon({ ...observedStudentCoupon, granted }, COUPON_RULES, FIXED_NOW)
+    assert.equal(result.category, 'bailian')
+    assert.equal(result.student, false)
+    assert.equal(result.ruleId, 'aliyun-generic-or-bailian-payg')
+  }
+})
+
+test('classifyCoupon never verifies student identity from a name or description alone', () => {
+  const coupon = makeCoupon({
+    amount: 300,
+    nominal: 300,
+    description: '云工开物 学生 300 元抵扣金',
+  })
+  const defaultResult = classifyCoupon(coupon, COUPON_RULES, FIXED_NOW)
+  assert.equal(defaultResult.category, 'bailian')
+  assert.equal(defaultResult.student, false)
+
+  const verifiedResult = classifyCoupon(coupon, studentRules, FIXED_NOW)
+  assert.equal(verifiedResult.category, 'bailian')
+  assert.equal(verifiedResult.student, true)
+  assert.equal(verifiedResult.ruleId, 'student-test')
+  assert.equal(verifiedResult.ruleVersion, 99)
+
+  const unverifiedRules = {
+    version: 2,
+    rules: [{ ...studentRules.rules[0], confidence: 'unverified' }],
+  }
+  const unverifiedResult = classifyCoupon(coupon, unverifiedRules, FIXED_NOW)
+  assert.equal(unverifiedResult.category, 'unknown')
+  assert.equal(unverifiedResult.confidence, 'unverified')
+
+  const expiredRules = {
+    version: 3,
+    rules: [{ ...studentRules.rules[0], validUntil: '2026-12-01T00:00:00Z' }],
+  }
+  const expiredResult = classifyCoupon(coupon, expiredRules, FIXED_NOW)
+  assert.equal(expiredResult.category, 'unknown')
+})
+
+test('classifyCoupon requires an active status and valid effective and expiry times', () => {
+  for (const status of ['available', 'AVAILABLE', 'Using', 'Normal']) {
+    assert.equal(classifyCoupon(makeCoupon({ status }), COUPON_RULES, FIXED_NOW).active, true)
+  }
+  for (const overrides of [
+    { status: 'Expired' },
+    { status: 'Cancelled' },
+    { status: '' },
+    { effective: FIXED_NOW + 1_000 },
+    { expiry: FIXED_NOW - 1 },
+    { effective: null },
+    { expiry: null },
+    { amount: 0 },
+  ]) {
+    const result = classifyCoupon(makeCoupon(overrides), COUPON_RULES, FIXED_NOW)
+    assert.equal(result.active, false)
+    assert.equal(result.category, 'unknown')
+  }
+})
+
+test('summarizeCoupons splits Bailian, student, unknown, and not-Bailian balances', () => {
   const summary = summarizeCoupons(
     [
-      { amount: 50, status: 'Available', effective: now - 1000, expiry: Date.parse('2026-12-25T00:00:00Z') },
-      { amount: 5, status: 'Available', effective: now - 1000, expiry: Date.parse('2026-12-25T00:00:00Z') },
-      { amount: 30, status: 'Available', effective: now - 1000, expiry: Date.parse('2026-12-31T00:00:00Z') },
-      { amount: 99, status: 'Expired', effective: now - 1000, expiry: now + 86_400_000 },
-      { amount: 99, status: 'Cancelled', effective: now - 1000, expiry: now + 86_400_000 },
-      { amount: 99, status: 'Available', effective: now + 86_400_000, expiry: now + 172_800_000 },
-      { amount: 0, status: 'Available', effective: now - 1000, expiry: now + 86_400_000 },
-      { amount: 99, status: 'Available', effective: now - 1000, expiry: now - 1 },
+      makeCoupon({
+        amount: 300,
+        nominal: 300,
+        description: '云工开物学生300元抵扣金',
+        expiry: Date.parse('2027-06-30T00:00:00Z'),
+      }),
+      makeCoupon({
+        amount: 63.68,
+        nominal: 80,
+        applicableProducts: '百炼大模型推理',
+        expiry: Date.parse('2026-12-25T00:00:00Z'),
+      }),
+      makeCoupon({ amount: 50, nominal: 50, applicableProducts: '' }),
+      makeCoupon({ amount: 100, nominal: 100, applicableProducts: '云服务器 ECS' }),
+      makeCoupon({ amount: 300, nominal: 300, status: 'Expired', expiry: FIXED_NOW - 1_000 }),
+      makeCoupon({ amount: 300, nominal: 300, effective: FIXED_NOW + 1_000 }),
+      makeCoupon({ amount: 0, nominal: 300 }),
     ],
-    now,
+    FIXED_NOW,
+    studentRules,
   )
-  assert.equal(summary.total, 85)
-  assert.equal(summary.count, 3)
-  assert.deepEqual(summary.nearest, { at: '2026-12-25T00:00:00.000Z', amount: 55 })
+  assert.equal(summary.bailianCouponBalance, 363.68)
+  assert.equal(summary.total, 363.68)
+  assert.equal(summary.studentCouponBalance, 300)
+  assert.equal(summary.otherBailianCouponBalance, 63.68)
+  assert.equal(summary.unknownCouponBalance, 50)
+  assert.equal(summary.notBailianCouponBalance, 100)
+  assert.equal(summary.activeCount, 4)
+  assert.equal(summary.bailianCount, 2)
+  assert.equal(summary.studentCount, 1)
+  assert.equal(summary.otherBailianCount, 1)
+  assert.equal(summary.unknownCount, 1)
+  assert.equal(summary.notBailianCount, 1)
+  assert.deepEqual(summary.nearest, { at: '2026-12-25T00:00:00.000Z', amount: 63.68 })
+  assert.equal(summary.rulesVersion, 99)
+})
+
+test('summarizeCoupons counts the observed student coupon in both Bailian and student balances', () => {
+  const summary = summarizeCoupons([observedStudentCoupon], FIXED_NOW)
+  assert.equal(summary.bailianCouponBalance, 263.68)
+  assert.equal(summary.studentCouponBalance, 263.68)
+  assert.equal(summary.otherBailianCouponBalance, 0)
+  assert.equal(summary.studentCount, 1)
+  assert.equal(summary.unknownCouponBalance, 0)
+  assert.equal(summary.notBailianCouponBalance, 0)
+  assert.equal(summary.rulesVersion, COUPON_RULES_VERSION)
+})
+
+test('summarizeCoupons leaves studentCouponBalance null when no coupon matches the verified student rule', () => {
+  const summary = summarizeCoupons(
+    [
+      makeCoupon({
+        amount: 300,
+        nominal: 300,
+        description: '云工开物 学生 300 元抵扣金',
+      }),
+    ],
+    FIXED_NOW,
+  )
+  assert.equal(summary.bailianCouponBalance, 300)
+  assert.equal(summary.studentCouponBalance, null)
+  assert.equal(summary.studentCount, 0)
+  assert.equal(summary.otherBailianCouponBalance, 300)
+})
+
+test('summarizeCoupons preserves amount precision', () => {
+  const summary = summarizeCoupons(
+    [
+      makeCoupon({ amount: 0.1 }),
+      makeCoupon({ amount: 0.2 }),
+      makeCoupon({ amount: 100.1 }),
+      makeCoupon({ amount: 200.2 }),
+    ],
+    FIXED_NOW,
+  )
+  assert.equal(summary.bailianCouponBalance, 300.6)
 })
 
 test('BSS permission and auth errors are classified without leaking the request', async () => {
@@ -271,5 +529,33 @@ test('normalizeCoupons accepts a single-coupon object wrapper', () => {
   })
   assert.equal(coupons.length, 1)
   assert.equal(coupons[0].amount, 7.5)
+})
+
+test('normalizeCoupons keeps official coupon metadata for rule verification', () => {
+  const coupons = normalizeCoupons({
+    Data: {
+      CashCoupon: [
+        {
+          CashCouponId: 34534253254325,
+          CashCouponNo: 'Q-b1485def8f04a',
+          Description: '云工开物 300 元抵扣金',
+          GrantedTime: '2026-12-01T00:00:00Z',
+          Balance: '300.00',
+          NominalValue: '300.00',
+          Status: 'available',
+          EffectiveTime: '2026-12-01T00:00:00Z',
+          ExpiryTime: '2027-12-01T00:00:00Z',
+          ApplicableProducts: '通用',
+          ApplicableScenarios: '阿里云按量付费账单',
+        },
+      ],
+    },
+  })
+  assert.equal(coupons[0].id, '34534253254325')
+  assert.equal(coupons[0].no, 'Q-b1485def8f04a')
+  assert.equal(coupons[0].description, '云工开物 300 元抵扣金')
+  assert.equal(coupons[0].granted, Date.parse('2026-12-01T00:00:00Z'))
+  assert.equal(coupons[0].amount, 300)
+  assert.equal(coupons[0].status, 'available')
 })
 

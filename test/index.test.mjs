@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import { BssError } from '../bss.mjs'
 import { BailianBillingPlugin, _internal } from '../index.mjs'
+import { COUPON_RULES } from '../coupon-rules.mjs'
 
 const FIXED_NOW = Date.parse('2026-12-20T12:00:00Z')
 const API_KEY = 'sk-unit-test-bailian-key'
@@ -29,18 +30,45 @@ const couponsBody = {
   Data: {
     CashCoupon: [
       {
+        CashCouponId: 1001,
+        Description: '云工开物高校学生通用权益 300 元抵扣金',
         Balance: '200.00',
         NominalValue: '300.00',
         Status: 'Available',
         EffectiveTime: '2026-12-01T00:00:00Z',
         ExpiryTime: '2026-12-31T23:59:59Z',
+        ApplicableProducts: '通用',
+        ApplicableScenarios: '阿里云按量付费账单,阿里云新购',
       },
       {
+        CashCouponId: 1002,
         Balance: '63.68',
         NominalValue: '80.00',
         Status: 'Available',
         EffectiveTime: '2026-12-01T00:00:00Z',
         ExpiryTime: '2026-12-25T00:00:00Z',
+        ApplicableProducts: '百炼大模型推理',
+        ApplicableScenarios: '阿里云按量付费账单',
+      },
+      {
+        CashCouponId: 1003,
+        Balance: '100.00',
+        NominalValue: '100.00',
+        Status: 'Available',
+        EffectiveTime: '2026-12-01T00:00:00Z',
+        ExpiryTime: '2026-12-28T00:00:00Z',
+        ApplicableProducts: '云服务器 ECS',
+        ApplicableScenarios: '阿里云按量付费账单',
+      },
+      {
+        CashCouponId: 1004,
+        Balance: '50.00',
+        NominalValue: '50.00',
+        Status: 'Available',
+        EffectiveTime: '2026-12-01T00:00:00Z',
+        ExpiryTime: '2026-12-27T00:00:00Z',
+        ApplicableProducts: '',
+        ApplicableScenarios: '阿里云按量付费账单',
       },
     ],
   },
@@ -111,7 +139,7 @@ test('maskAccessKeyId and scrub never expose an AccessKey, Secret, or API Key', 
   assert.match(scrubbed, /\[redacted\]/)
 })
 
-test('buildUsage returns a combined balance and one window per valid coupon', () => {
+test('buildUsage counts only verified Bailian coupons in the main balance and separates other buckets', () => {
   const usage = _internal.buildUsage({
     balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
     coupons: [
@@ -121,6 +149,8 @@ test('buildUsage returns a combined balance and one window per valid coupon', ()
         status: 'Available',
         effective: FIXED_NOW - 1,
         expiry: Date.parse('2026-12-31T23:59:59Z'),
+        applicableProducts: '通用',
+        applicableScenarios: '阿里云按量付费账单',
       },
       {
         amount: 63.68,
@@ -128,18 +158,48 @@ test('buildUsage returns a combined balance and one window per valid coupon', ()
         status: 'Available',
         effective: FIXED_NOW - 1,
         expiry: Date.parse('2026-12-25T00:00:00Z'),
+        applicableProducts: '百炼大模型推理',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+      {
+        amount: 100,
+        nominal: 100,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+        applicableProducts: '云服务器 ECS',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+      {
+        amount: 50,
+        nominal: 50,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+        applicableProducts: '',
+        applicableScenarios: '阿里云按量付费账单',
       },
     ],
     user: 'LTAI****1234',
     now: FIXED_NOW,
   })
-  assert.equal(usage.plan, 'Alibaba Cloud · Pay-As-You-Go')
+  assert.equal(usage.plan, '百炼专用抵扣额度')
   assert.equal(usage.user, 'LTAI****1234')
   assert.equal(usage.signIn, 'kept')
   assert.equal(usage.kind, 'balance')
-  assert.deepEqual(usage.windows, [
+  assert.equal(usage.balance, '¥263.68')
+  assert.equal(usage.bailianCouponBalance, 263.68)
+  assert.equal(usage.studentCouponBalance, null)
+  assert.equal(usage.otherBailianCouponBalance, 263.68)
+  assert.equal(usage.unknownCouponBalance, 50)
+  assert.equal(usage.notBailianCouponBalance, 100)
+  assert.equal(usage.accountAvailableAmount, 1234.5)
+  assert.equal(usage.couponRulesVersion, 2)
+  assert.equal(usage.dataStatus, 'live')
+  assert.equal(usage.queriedAt, '2026-12-20T12:00:00.000Z')
+  assert.deepEqual(usage.windows.slice(0, 2), [
     {
-      name: '代金券',
+      name: '百炼可用代金券',
       used: 33.33,
       amount: 100,
       limit: 300,
@@ -149,7 +209,7 @@ test('buildUsage returns a combined balance and one window per valid coupon', ()
       runsOut: 200,
     },
     {
-      name: '代金券',
+      name: '百炼可用代金券',
       used: 20.4,
       amount: 16.32,
       limit: 80,
@@ -159,17 +219,202 @@ test('buildUsage returns a combined balance and one window per valid coupon', ()
       runsOut: 63.68,
     },
   ])
-  assert.equal(usage.balance, '¥1,498.18')
+  assert.deepEqual(usage.windows[2], {
+    name: '待确认代金券',
+    balance: 50,
+    balanceText: '¥50.00 · 不计入百炼额度',
+    unit: 'CNY',
+    aside: true,
+  })
+  assert.deepEqual(usage.windows[3], {
+    name: '不适用百炼的代金券',
+    balance: 100,
+    balanceText: '¥100.00 · 不计入百炼额度',
+    unit: 'CNY',
+    aside: true,
+  })
+  assert.equal(usage.windows[4].name, '阿里云账户可用额度')
+  assert.equal(usage.windows[4].balance, 1234.5)
+  assert.match(usage.windows[4].balanceText, /独立口径/)
+  assert.equal(usage.windows.length, 5)
+  assert.equal(usage.windows.some((window) => window.name === '数据状态'), false)
 })
 
-test('buildUsage uses available amount when there are no valid coupons', () => {
+test('buildUsage separates verified student coupons from other Bailian coupons', () => {
+  const rules = {
+    version: 7,
+    rules: [
+      {
+        id: 'student-test',
+        enabled: true,
+        category: 'bailian',
+        confidence: 'verified',
+        student: true,
+        match: {
+          productsAny: ['通用'],
+          scenariosAny: ['按量付费'],
+          descriptionAny: ['云工开物'],
+        },
+        reason: '测试用已验证学生券规则',
+      },
+      ...COUPON_RULES.rules,
+    ],
+  }
   const usage = _internal.buildUsage({
-    balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
-    coupons: [],
+    balance: { available: 0, cash: 0, currency: 'CNY' },
+    coupons: [
+      {
+        amount: 268.5,
+        nominal: 300,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: Date.parse('2027-06-30T00:00:00Z'),
+        description: '云工开物学生 300 元抵扣金',
+        applicableProducts: '通用',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+      {
+        amount: 50,
+        nominal: 100,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+        applicableProducts: '百炼大模型推理',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+    ],
+    rules,
     now: FIXED_NOW,
   })
-  assert.equal(usage.balance, '¥1,234.50')
-  assert.deepEqual(usage.windows, [])
+  assert.equal(usage.plan, '阿里云百炼 · 云工开物学生券')
+  assert.equal(usage.balance, '¥318.50')
+  assert.deepEqual(usage.windows, [
+    {
+      name: '学生券',
+      used: 10.5,
+      amount: 31.5,
+      limit: 300,
+      unit: '元',
+      aside: true,
+      runsOutAt: '2027-06-30T00:00:00.000Z',
+      runsOut: 268.5,
+    },
+    { name: '学生券', display: '2027-06-30 到期', aside: true },
+    {
+      name: '百炼可用代金券',
+      used: 50,
+      amount: 50,
+      limit: 100,
+      unit: '元',
+      aside: true,
+      runsOutAt: '2026-12-21T12:00:00.000Z',
+      runsOut: 50,
+    },
+    { name: '其他百炼券', balance: 50, balanceText: '¥50.00', unit: 'CNY', aside: true },
+  ])
+})
+
+test('buildUsage omits the student progress bar when the verified face value is unavailable', () => {
+  const rules = {
+    version: 8,
+    rules: [
+      {
+        id: 'student-no-nominal-test',
+        enabled: true,
+        category: 'bailian',
+        confidence: 'verified',
+        student: true,
+        match: {
+          productsAny: ['通用'],
+          scenariosAny: ['按量付费'],
+          descriptionAny: ['云工开物'],
+        },
+      },
+    ],
+  }
+  const usage = _internal.buildUsage({
+    balance: { available: 0, cash: 0, currency: 'CNY' },
+    coupons: [
+      {
+        amount: 50,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+        description: '云工开物学生券',
+        applicableProducts: '通用',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+    ],
+    rules,
+    now: FIXED_NOW,
+  })
+  assert.equal(usage.plan, '阿里云百炼 · 云工开物学生券')
+  assert.equal(usage.balance, '¥50.00')
+  assert.deepEqual(usage.windows, [
+    { name: '学生券', display: '面额未确认 · 2026-12-21 到期', aside: true },
+  ])
+  assert.equal(usage.windows.some((window) => Object.hasOwn(window, 'limit')), false)
+})
+
+test('buildUsage aggregates multiple confirmed student coupons and uses the nearest expiry', () => {
+  const studentCoupon = (overrides) => ({
+    status: 'Available',
+    effective: FIXED_NOW - 86_400_000,
+    expiry: Date.parse('2027-06-30T00:00:00Z'),
+    granted: Date.parse('2026-11-27T05:22:10Z'),
+    applicableProducts: '通用（不适用商品名单除外）',
+    applicableScenarios: '阿里云按量付费账单',
+    description: '阿里云云工开物学生专属代金券',
+    nominal: 300,
+    ...overrides,
+  })
+  const usage = _internal.buildUsage({
+    balance: { available: 0, cash: 0, currency: 'CNY' },
+    coupons: [
+      studentCoupon({ amount: 200, effective: FIXED_NOW - 2 * 86_400_000 }),
+      studentCoupon({ amount: 100, expiry: Date.parse('2027-05-01T00:00:00Z') }),
+    ],
+    now: FIXED_NOW,
+  })
+  assert.equal(usage.balance, '¥300.00')
+  assert.deepEqual(usage.windows, [
+    {
+      name: '学生券',
+      used: 50,
+      amount: 300,
+      limit: 600,
+      unit: '元',
+      aside: true,
+      runsOutAt: '2027-05-01T00:00:00.000Z',
+      runsOut: 300,
+    },
+    { name: '学生券', display: '2027-05-01 到期', aside: true },
+  ])
+})
+
+test('buildUsage leaves the main balance empty when no coupon is verified for Bailian', () => {
+  const usage = _internal.buildUsage({
+    balance: { available: 1234.5, cash: 234.5, currency: 'CNY' },
+    coupons: [
+      {
+        amount: 50,
+        nominal: 50,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+        applicableProducts: '',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+    ],
+    now: FIXED_NOW,
+  })
+  assert.equal(usage.balance, undefined)
+  assert.equal(usage.plan, '阿里云账户额度与代金券')
+  assert.equal(usage.windows[0].name, '百炼可用代金券')
+  assert.match(usage.windows[0].display, /¥0\.00/)
+  assert.equal(usage.windows[1].name, '待确认代金券')
+  assert.equal(usage.windows[2].name, '阿里云账户可用额度')
+  assert.equal(usage.windows[2].balance, 1234.5)
 })
 
 test('buildUsage falls back to the coupon balance when its nominal value is missing', () => {
@@ -181,11 +426,14 @@ test('buildUsage falls back to the coupon balance when its nominal value is miss
         status: 'Available',
         effective: FIXED_NOW - 1,
         expiry: FIXED_NOW + 86_400_000,
+        applicableProducts: '通用',
+        applicableScenarios: '阿里云按量付费账单',
       },
     ],
     now: FIXED_NOW,
   })
-  assert.equal(usage.windows.length, 1)
+  assert.equal(usage.balance, '¥5.00')
+  assert.equal(usage.windows.length, 2)
   assert.equal(usage.windows[0].limit, 5)
   assert.equal(usage.windows[0].amount, 0)
   assert.equal(usage.windows[0].used, 0)
@@ -202,11 +450,36 @@ test('buildUsage falls back to aside rows when coupon lookup fails', () => {
   assert.equal(usage.kind, 'balance')
   assert.equal(usage.balance, undefined)
   assert.equal(usage.windows.length, 3)
-  assert.equal(usage.windows[0].name, '可用额度')
-  assert.equal(usage.windows[1].name, '现金余额')
-  assert.equal(usage.windows[2].name, '有效代金券')
+  assert.equal(usage.windows[0].name, '阿里云账户可用额度')
+  assert.equal(usage.windows[1].name, '阿里云现金余额')
+  assert.equal(usage.windows[2].name, '百炼可用代金券')
   assert.match(usage.windows[2].display, /读取失败/)
   assert.ok(usage.windows.every((window) => window.aside === true))
+})
+
+test('buildUsage marks cached reads without pretending they are live', () => {
+  const usage = _internal.buildUsage({
+    balance: { available: 10, cash: 10, currency: 'CNY' },
+    coupons: [
+      {
+        amount: 200,
+        nominal: 300,
+        status: 'Available',
+        effective: FIXED_NOW - 1,
+        expiry: FIXED_NOW + 86_400_000,
+        applicableProducts: '通用',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+    ],
+    now: FIXED_NOW,
+    dataStatus: 'cached',
+    queriedAt: FIXED_NOW - 30_000,
+  })
+  assert.equal(usage.balance, '¥200.00')
+  assert.equal(usage.dataStatus, 'cached')
+  assert.equal(usage.queriedAt, '2026-12-20T11:59:30.000Z')
+  const status = usage.windows.find((window) => window.name === '数据状态')
+  assert.match(status.display, /缓存 · 查询于 2026-12-20T11:59:30\.000Z/)
 })
 
 test('normalizeEndpoints accept https and reject unsafe or malformed URLs', () => {
@@ -239,7 +512,7 @@ test('plugin exposes browser OAuth, manual AccessKey, and model-only login metho
   assert.equal(cfg.provider.bailian.api, 'https://keep.example/v1')
   assert.deepEqual(cfg.provider.bailian.models, { keep: { id: 'keep' } })
   assert.deepEqual(cfg.provider['bailian-billing'], {
-    name: 'Bailian Complete',
+    name: 'Bailian Student Edition',
     api: 'https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1',
     npm: '@ai-sdk/openai-compatible',
     billing: 'payg',
@@ -285,6 +558,14 @@ test('config preserves a user-selected provider name and custom API URL', async 
   assert.equal(cfg.provider['bailian-billing'].api, 'https://custom.example/v1')
   assert.equal(cfg.provider['bailian-billing'].npm, 'custom-npm')
   assert.deepEqual(cfg.provider['bailian-billing'].models, { custom: {} })
+})
+
+test('config migrates legacy default names to the Student Edition display name', async () => {
+  for (const name of ['Bailian Billing', 'Bailian Complete']) {
+    const cfg = { provider: { 'bailian-billing': { name } } }
+    await _internal.makeConfig({})(cfg)
+    assert.equal(cfg.provider['bailian-billing'].name, 'Bailian Student Edition')
+  }
 })
 
 test('full authorize validates Bailian models and both BSS endpoints', async () => {
@@ -452,14 +733,23 @@ test('usage uses full RAM credentials and masks the AccessKey ID', async () => {
     metadata: { mode: 'full', accessKeyId: AK, accessKeySecret: SECRET },
   }))
   assert.equal(result.kind, 'balance')
-  assert.equal(result.windows.length, 2)
-  assert.equal(result.windows[0].name, '代金券')
+  assert.equal(result.windows.length, 5)
+  assert.equal(result.windows[0].name, '百炼可用代金券')
   assert.equal(result.windows[0].limit, 300)
   assert.equal(result.windows[0].amount, 100)
   assert.equal(result.windows[0].unit, '元')
   assert.equal(result.windows[1].limit, 80)
   assert.equal(result.windows[1].amount, 16.32)
-  assert.equal(result.balance, '¥1,498.18')
+  assert.equal(result.windows[2].name, '待确认代金券')
+  assert.equal(result.windows[2].balance, 50)
+  assert.equal(result.windows[3].name, '不适用百炼的代金券')
+  assert.equal(result.windows[3].balance, 100)
+  assert.equal(result.windows[4].name, '阿里云账户可用额度')
+  assert.equal(result.windows[4].balance, 1234.5)
+  assert.equal(result.windows.some((window) => window.name === '数据状态'), false)
+  assert.equal(result.balance, '¥263.68')
+  assert.equal(result.dataStatus, 'live')
+  assert.equal(result.windows.some((window) => window.name === '学生专属抵扣金'), false)
   assert.equal(result.user, 'LTAI****1234')
   assert.equal(result.signIn, 'kept')
   assert.deepEqual(calls.map((call) => call.action).sort(), ['QueryAccountBalance', 'QueryCashCoupons'])
@@ -487,9 +777,9 @@ test('model-only and legacy usage records choose the right credential mode', asy
     metadata: { accessKeyId: AK, endpoint: 'https://business.aliyuncs.com/' },
   }))
   assert.equal(result.kind, 'balance')
-  assert.equal(result.windows.length, 2)
-  assert.equal(result.windows[0].name, '代金券')
-  assert.equal(result.balance, '¥1,498.18')
+  assert.equal(result.windows.length, 5)
+  assert.equal(result.windows[0].name, '百炼可用代金券')
+  assert.equal(result.balance, '¥263.68')
   assert.equal(legacy.calls.length, 2)
 })
 
@@ -503,16 +793,47 @@ test('usage caches successful reads for 60 seconds and separates credentials', a
   })
   const first = await usage(getAuth)
   assert.equal(first.kind, 'balance')
-  assert.equal(first.windows.length, 2)
-  assert.equal(first.windows[0].name, '代金券')
+  assert.equal(first.windows.length, 5)
+  assert.equal(first.windows[0].name, '百炼可用代金券')
+  assert.equal(first.dataStatus, 'live')
   assert.equal(calls.length, 2)
   now += 30_000
   const cached = await usage(getAuth)
-  assert.deepEqual(cached, first)
+  assert.equal(cached.balance, first.balance)
+  assert.equal(cached.dataStatus, 'cached')
+  assert.equal(cached.queriedAt, first.queriedAt)
+  assert.match(cached.windows.find((window) => window.name === '数据状态').display, /缓存 · 查询于/)
   assert.equal(calls.length, 2)
   now += 30_001
   await usage(getAuth)
   assert.equal(calls.length, 4)
+})
+
+test('usage does not serve a stale cache as live when the refresh fails', async () => {
+  let now = FIXED_NOW
+  let fail = false
+  const fetchImpl = async (url) => {
+    const action = new URL(String(url)).searchParams.get('Action')
+    if (fail) return jsonResponse({ Code: 'InternalError', Message: 'temporary', Success: false }, 500)
+    if (action === 'QueryAccountBalance') return jsonResponse(balanceBody)
+    if (action === 'QueryCashCoupons') return jsonResponse(couponsBody)
+    throw new Error('unexpected URL ' + url)
+  }
+  const usage = _internal.makeUsage({}, deps(fetchImpl, { now: () => now, retryDelayMs: 0 }), new Map())
+  const getAuth = async () => ({
+    key: API_KEY,
+    metadata: { mode: 'full', accessKeyId: AK, accessKeySecret: SECRET },
+  })
+  const live = await usage(getAuth)
+  assert.equal(live.dataStatus, 'live')
+  assert.equal(live.balance, '¥263.68')
+
+  fail = true
+  now += 60_001
+  const failed = await usage(getAuth)
+  assert.equal(failed.dataStatus, 'error')
+  assert.equal(failed.balance, undefined)
+  assert.ok(failed.error)
 })
 
 test('usage marks rejected RAM credentials as expired and never leaks secrets', async () => {
@@ -785,16 +1106,27 @@ test('OAuth usage exchanges a temporary STS token, reuses it, and builds the bal
 
   const first = await usage(getAuth)
   assert.equal(first.kind, 'balance')
-  assert.equal(first.balance, '¥1,498.18')
+  assert.equal(first.balance, '¥263.68')
+  assert.equal(first.dataStatus, 'live')
   assert.equal(first.user, 'Alibaba Cloud OAuth')
   assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
   const billing = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
   assert.equal(billing.length, 2)
   assert.ok(billing.every((call) => call.parsed.searchParams.get('SecurityToken') === STS_TOKEN))
 
-  now += 60_001
+  now += 30_000
+  const cached = await usage(getAuth)
+  assert.equal(cached.kind, 'balance')
+  assert.equal(cached.balance, '¥263.68')
+  assert.equal(cached.dataStatus, 'cached')
+  assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
+  assert.equal(oauth.calls.filter((call) => call.parsed.searchParams.has('Action')).length, 2)
+
+  now += 30_001
   const second = await usage(getAuth)
   assert.equal(second.kind, 'balance')
+  assert.equal(second.balance, '¥263.68')
+  assert.equal(second.dataStatus, 'live')
   assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
   assert.equal(oauth.calls.filter((call) => call.parsed.searchParams.has('Action')).length, 4)
   assert.equal(JSON.stringify(first).includes(STS_SECRET), false)

@@ -31,7 +31,8 @@ import {
 } from './oauth.mjs'
 
 const ID = 'bailian-billing'
-const DISPLAY_NAME = 'Bailian Complete'
+const DISPLAY_NAME = 'Bailian Student Edition'
+const LEGACY_DISPLAY_NAMES = new Set(['Bailian Billing', 'Bailian Complete'])
 const SOURCE = `magpie-plugin-bailian/${pkg.version}`
 const TIMEOUT_MS = 20_000
 const CACHE_TTL_MS = 60_000
@@ -255,52 +256,123 @@ export const formatMoney = (amount, currency) => {
   return { balance: round2(amount), text: `${two} ${code}`, unit: code }
 }
 
+const DATA_STATUS_NAME = '数据状态'
+
+const isoTime = (value) => {
+  const date = value instanceof Date ? value : new Date(value)
+  return Number.isFinite(date.getTime()) ? date.toISOString() : ''
+}
+
+const dateOnly = (value) => {
+  const date = value instanceof Date ? value : new Date(value)
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : ''
+}
+
+const applyDataStatus = (value, status, at) => {
+  const iso = isoTime(at)
+  const windows = (Array.isArray(value.windows) ? value.windows : []).filter(
+    (window) => window && window.name !== DATA_STATUS_NAME,
+  )
+  if (iso && status !== 'live') {
+    windows.push({
+      name: DATA_STATUS_NAME,
+      display: status === 'cached' ? `缓存 · 查询于 ${iso}` : `实时查询 · ${iso}`,
+      aside: true,
+    })
+  }
+  const out = { ...value, windows, dataStatus: status }
+  if (iso) out.queriedAt = iso
+  return out
+}
+
 export const buildUsage = ({
   balance,
   coupons = null,
   couponError = null,
   user = '',
   now = Date.now(),
+  rules,
+  dataStatus = 'live',
+  queriedAt = now,
 } = {}) => {
   const windows = []
   let main = null
   const currency = balance && balance.currency ? balance.currency : 'CNY'
   const available = balance ? formatMoney(balance.available, currency) : null
   const cash = balance ? formatMoney(balance.cash, currency) : null
-  const wallet = (name, money) => ({
+  const wallet = (name, money, note = '') => ({
     name,
     balance: money.balance,
-    balanceText: money.text,
+    balanceText: note ? `${money.text} · ${note}` : money.text,
     unit: money.unit,
     aside: true,
   })
+  const display = (name, message) => ({ name, display: message, aside: true })
+  const summary = couponError ? null : coupons ? summarizeCoupons(coupons, now, rules) : null
+  const hasBailian = Boolean(summary && summary.bailianCount > 0)
+  const studentMode = Boolean(summary && summary.studentCount > 0)
+  const studentCoupons = studentMode ? summary.studentCoupons : []
+  const confirmedFace = (coupon) => {
+    const amount = Number(coupon.amount)
+    const face = Number(coupon.nominal)
+    return Number.isFinite(face) && face > 0 && face >= amount ? round2(face) : null
+  }
+  const allStudentFacesConfirmed =
+    studentCoupons.length > 0 && studentCoupons.every((coupon) => confirmedFace(coupon) !== null)
+  const firstStudentTime = (field) => {
+    const times = studentCoupons.map((coupon) => Number(coupon[field])).filter(Number.isFinite)
+    return times.length ? Math.min(...times) : null
+  }
+  const moneyUnit = currency === 'CNY' || currency === 'RMB' ? '元' : formatMoney(0, currency).unit
 
   if (couponError) {
-    if (available) windows.push(wallet('可用额度', available))
-    if (cash) windows.push(wallet('现金余额', cash))
-    windows.push({
-      name: '有效代金券',
-      display: couponErrorDisplay(couponError),
-      aside: true,
-    })
+    if (available && available.balance > 0) windows.push(wallet('阿里云账户可用额度', available, '独立口径'))
+    if (cash && cash.balance > 0) windows.push(wallet('阿里云现金余额', cash, '独立口径'))
+    windows.push(display('百炼可用代金券', couponErrorDisplay(couponError)))
   } else {
-    const base = available || cash
-    const summary = coupons ? summarizeCoupons(coupons, now) : null
-    const total = base ? base.balance + (summary ? summary.total : 0) : null
-    main = total === null ? null : formatMoney(total, currency)
-    if (summary && summary.active.length) {
-      for (const coupon of summary.active) {
+    if (hasBailian) {
+      main = formatMoney(summary.bailianCouponBalance, currency)
+      if (studentMode) {
+        const remainingTotal = round2(summary.studentCouponBalance)
+        const expiryAt = firstStudentTime('expiry')
+        if (allStudentFacesConfirmed) {
+          const faceTotal = round2(
+            studentCoupons.reduce((total, coupon) => total + confirmedFace(coupon), 0),
+          )
+          const usedTotal = round2(Math.max(0, faceTotal - remainingTotal))
+          const ring = {
+            name: '学生券',
+            used: faceTotal > 0 ? round2((usedTotal / faceTotal) * 100) : 0,
+            amount: usedTotal,
+            limit: faceTotal,
+            unit: moneyUnit,
+            aside: true,
+          }
+          if (Number.isFinite(expiryAt)) {
+            ring.runsOutAt = new Date(expiryAt).toISOString()
+            ring.runsOut = remainingTotal
+          }
+          windows.push(ring)
+          if (Number.isFinite(expiryAt)) windows.push(display('学生券', `${dateOnly(expiryAt)} 到期`))
+        } else {
+          const parts = ['面额未确认']
+          if (Number.isFinite(expiryAt)) parts.push(`${dateOnly(expiryAt)} 到期`)
+          windows.push(display('学生券', parts.join(' · ')))
+        }
+      }
+      for (const coupon of summary.bailianCoupons) {
+        if (coupon.classification.student) continue
         const amount = Number(coupon.amount) > 0 ? Number(coupon.amount) : 0
         const face = Number(coupon.nominal)
         const limit = round2(Number.isFinite(face) && face > amount ? face : amount)
         const remaining = Math.min(amount, limit)
         const usedAmount = round2(Math.max(0, limit - remaining))
         const window = {
-          name: '代金券',
+          name: '百炼可用代金券',
           used: limit > 0 ? round2((usedAmount / limit) * 100) : 0,
           amount: usedAmount,
           limit,
-          unit: currency === 'CNY' || currency === 'RMB' ? '元' : formatMoney(0, currency).unit,
+          unit: moneyUnit,
           aside: true,
         }
         if (Number.isFinite(coupon.expiry)) {
@@ -309,24 +381,58 @@ export const buildUsage = ({
         }
         windows.push(window)
       }
+      if (studentMode && summary.otherBailianCouponBalance > 0) {
+        windows.push(wallet('其他百炼券', formatMoney(summary.otherBailianCouponBalance, currency)))
+      }
+    } else if (summary) {
+      windows.push(
+        display('百炼可用代金券', `${formatMoney(0, currency).text} · 未发现已确认适用于百炼的代金券`),
+      )
     }
+    if (summary) {
+      if (summary.unknownCount > 0) {
+        windows.push(wallet('待确认代金券', formatMoney(summary.unknownCouponBalance, currency), '不计入百炼额度'))
+      }
+      if (summary.notBailianCount > 0) {
+        windows.push(
+          wallet('不适用百炼的代金券', formatMoney(summary.notBailianCouponBalance, currency), '不计入百炼额度'),
+        )
+      }
+    }
+    if (available && available.balance > 0) windows.push(wallet('阿里云账户可用额度', available, '独立口径'))
+    else if (cash && cash.balance > 0) windows.push(wallet('阿里云现金余额', cash, '独立口径'))
   }
 
+  const planBase = hasBailian
+    ? studentMode
+      ? '阿里云百炼 · 云工开物学生券'
+      : '百炼专用抵扣额度'
+    : '阿里云账户额度与代金券'
   const out = {
     kind: 'balance',
-    plan: 'Alibaba Cloud · Pay-As-You-Go',
+    plan: planBase,
     windows,
     signIn: 'kept',
   }
+  if (summary) {
+    out.bailianCouponBalance = summary.bailianCouponBalance
+    out.studentCouponBalance = summary.studentCouponBalance
+    out.otherBailianCouponBalance = summary.otherBailianCouponBalance
+    out.unknownCouponBalance = summary.unknownCouponBalance
+    out.notBailianCouponBalance = summary.notBailianCouponBalance
+    out.couponRulesVersion = summary.rulesVersion
+  }
+  if (available) out.accountAvailableAmount = available.balance
   if (!couponError && main) out.balance = main.text
   const label = text(user)
   if (label) out.user = label
-  return out
+  return applyDataStatus(out, dataStatus, queriedAt)
 }
 
 const usageError = (message, secrets, error = null) => ({
   windows: [],
   error: boundedError(message, secrets),
+  dataStatus: 'error',
   signIn:
     (error instanceof BssError && error.kind === 'auth') || (error instanceof OAuthError && error.kind === 'auth')
       ? 'expired'
@@ -680,7 +786,7 @@ const makeConfig = (options = {}) => async (cfg) => {
     baseURL = DEFAULT_BASE_URL
   }
   const existing = isPlainObject(cfg.provider[ID]) ? cfg.provider[ID] : {}
-  const preserveName = existing.name && existing.name !== 'Bailian Billing' ? existing.name : DISPLAY_NAME
+  const preserveName = existing.name && !LEGACY_DISPLAY_NAMES.has(existing.name) ? existing.name : DISPLAY_NAME
   cfg.provider[ID] = {
     ...existing,
     name: preserveName,
@@ -767,7 +873,7 @@ const readBillingCard = async ({
 }) => {
   if (deps.cacheTtlMs > 0) {
     const hit = cache.get(cacheKey)
-    if (hit && now - hit.at < deps.cacheTtlMs) return hit.value
+    if (hit && now - hit.at < deps.cacheTtlMs) return applyDataStatus(hit.value, 'cached', hit.at)
   }
 
   const signed = { ...credentials, endpoint, deps }
@@ -794,6 +900,8 @@ const readBillingCard = async ({
     couponError,
     user,
     now,
+    dataStatus: 'live',
+    queriedAt: now,
   })
   if (!couponError && deps.cacheTtlMs > 0) cache.set(cacheKey, { at: now, value })
   return value
@@ -847,7 +955,7 @@ const makeUsage = (options, deps, cache, stsCache = new Map()) => async (getAuth
     const cacheKey = cacheKeyFor('oauth', siteType, endpoint, accessToken)
     if (deps.cacheTtlMs > 0) {
       const hit = cache.get(cacheKey)
-      if (hit && now - hit.at < deps.cacheTtlMs) return hit.value
+      if (hit && now - hit.at < deps.cacheTtlMs) return applyDataStatus(hit.value, 'cached', hit.at)
     }
 
     let sts
@@ -954,6 +1062,7 @@ export const _internal = {
   describeBssError,
   describeModelsError,
   formatMoney,
+  applyDataStatus,
   buildUsage,
   authorize,
   makeOAuthAuthorize,

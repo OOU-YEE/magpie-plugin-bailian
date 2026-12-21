@@ -2,6 +2,7 @@
 // Zero third-party dependencies: only node:crypto and global fetch are used.
 
 import { createHmac, randomUUID } from 'node:crypto'
+import { COUPON_RULES } from './coupon-rules.mjs'
 
 export const BSS_ENDPOINT = 'https://business.aliyuncs.com/'
 export const BSS_VERSION = '2017-12-14'
@@ -53,6 +54,20 @@ export const toNumber = (value) => {
 }
 
 const round2 = (value) => Math.round((value + Number.EPSILON) * 100) / 100
+
+const ACTIVE_COUPON_STATUSES = new Set(['available', 'active', 'using', 'usable', 'normal'])
+const COUPON_CATEGORIES = new Set(['bailian', 'not_bailian', 'unknown'])
+const RULE_CONDITION_KEYS = [
+  'productsAny',
+  'productsExactAny',
+  'productsNone',
+  'productsExactNone',
+  'scenariosAny',
+  'descriptionAny',
+  'nominalAny',
+  'grantedFrom',
+  'grantedUntil',
+]
 
 const parseTime = (value) => {
   if (typeof value === 'number') {
@@ -286,6 +301,10 @@ export const normalizeCoupons = (body) =>
   couponRows(body)
     .filter(isPlainObject)
     .map((row) => ({
+      id: text(row.CashCouponId ?? row.CouponId ?? row.Id),
+      no: text(row.CashCouponNo ?? row.CouponNo),
+      description: text(row.Description ?? row.Remark),
+      granted: parseTime(row.GrantedTime ?? row.GrantTime),
       amount: toNumber(row.Balance ?? row.SurplusAmount) ?? 0,
       nominal: toNumber(row.NominalValue ?? row.TotalAmount) ?? 0,
       status: text(row.Status),
@@ -295,33 +314,204 @@ export const normalizeCoupons = (body) =>
       applicableScenarios: text(row.ApplicableScenarios),
     }))
 
-export const summarizeCoupons = (coupons, now = Date.now()) => {
-  const active = []
-  let total = 0
-  let nearestAt = null
-  let nearestAmount = 0
-  for (const coupon of Array.isArray(coupons) ? coupons : []) {
-    if (!isPlainObject(coupon) || !(Number(coupon.amount) > 0)) continue
-    const status = text(coupon.status).toLowerCase()
-    if (status && !['available', 'active', 'using', 'usable', 'normal'].includes(status)) continue
-    if (Number.isFinite(coupon.effective) && coupon.effective > now) continue
-    if (Number.isFinite(coupon.expiry) && coupon.expiry <= now) continue
-    active.push(coupon)
-    total += coupon.amount
-    if (Number.isFinite(coupon.expiry)) {
-      if (nearestAt === null || coupon.expiry < nearestAt) {
-        nearestAt = coupon.expiry
-        nearestAmount = coupon.amount
-      } else if (coupon.expiry === nearestAt) {
-        nearestAmount += coupon.amount
-      }
+const normalizeRules = (rules) => {
+  if (Array.isArray(rules)) return { version: COUPON_RULES.version, rules }
+  if (isPlainObject(rules) && Array.isArray(rules.rules)) {
+    const version = Number(rules.version)
+    return { version: Number.isFinite(version) ? version : COUPON_RULES.version, rules: rules.rules }
+  }
+  return COUPON_RULES
+}
+
+const includesAny = (value, needles) => {
+  const haystack = text(value).toLowerCase()
+  if (!haystack) return false
+  return needles
+    .map((needle) => text(needle).toLowerCase())
+    .filter(Boolean)
+    .some((needle) => haystack.includes(needle))
+}
+
+const includesExactAny = (value, needles) => {
+  const tokens = text(value)
+    .toLowerCase()
+    .split(/[,，;；、|/]+/)
+    .map((token) => token.trim())
+    .filter(Boolean)
+  return needles
+    .map((needle) => text(needle).toLowerCase())
+    .filter(Boolean)
+    .some((needle) => tokens.includes(needle))
+}
+
+const hasRuleConditions = (match) =>
+  RULE_CONDITION_KEYS.some((key) =>
+    Array.isArray(match[key]) ? match[key].length > 0 : text(match[key]) !== '',
+  )
+
+const matchesRule = (coupon, rule, now) => {
+  if (!isPlainObject(rule) || rule.enabled === false) return false
+  if (rule.confidence !== 'verified' || !COUPON_CATEGORIES.has(rule.category)) return false
+  const validFrom = rule.validFrom ? Date.parse(rule.validFrom) : null
+  const validUntil = rule.validUntil ? Date.parse(rule.validUntil) : null
+  if (rule.validFrom && !Number.isFinite(validFrom)) return false
+  if (rule.validUntil && !Number.isFinite(validUntil)) return false
+  if (Number.isFinite(validFrom) && now < validFrom) return false
+  if (Number.isFinite(validUntil) && now > validUntil) return false
+  const match = isPlainObject(rule.match) ? rule.match : {}
+  if (!hasRuleConditions(match)) return false
+  const productsAny = Array.isArray(match.productsAny) && match.productsAny.length > 0
+  const productsExactAny = Array.isArray(match.productsExactAny) && match.productsExactAny.length > 0
+  if (productsAny || productsExactAny) {
+    const matched =
+      (productsAny && includesAny(coupon.applicableProducts, match.productsAny)) ||
+      (productsExactAny && includesExactAny(coupon.applicableProducts, match.productsExactAny))
+    if (!matched) return false
+  }
+  const productsNone = Array.isArray(match.productsNone) && match.productsNone.length > 0
+  const productsExactNone = Array.isArray(match.productsExactNone) && match.productsExactNone.length > 0
+  if (productsNone || productsExactNone) {
+    const excluded =
+      (productsNone && includesAny(coupon.applicableProducts, match.productsNone)) ||
+      (productsExactNone && includesExactAny(coupon.applicableProducts, match.productsExactNone))
+    if (!text(coupon.applicableProducts) || excluded) return false
+  }
+  if (Array.isArray(match.scenariosAny) && match.scenariosAny.length) {
+    if (!includesAny(coupon.applicableScenarios, match.scenariosAny)) return false
+  }
+  if (Array.isArray(match.descriptionAny) && match.descriptionAny.length) {
+    if (!includesAny(coupon.description, match.descriptionAny)) return false
+  }
+  if (Array.isArray(match.nominalAny) && match.nominalAny.length) {
+    const nominal = toNumber(coupon.nominal)
+    if (nominal === null || !match.nominalAny.map(Number).includes(nominal)) return false
+  }
+  if (match.grantedFrom || match.grantedUntil) {
+    const granted = parseTime(coupon.granted)
+    if (granted === null) return false
+    if (match.grantedFrom) {
+      const from = Date.parse(match.grantedFrom)
+      if (!Number.isFinite(from) || granted < from) return false
+    }
+    if (match.grantedUntil) {
+      const until = Date.parse(match.grantedUntil)
+      if (!Number.isFinite(until) || granted > until) return false
     }
   }
+  return true
+}
+
+export const classifyCoupon = (coupon, rules = COUPON_RULES, now = Date.now()) => {
+  const ruleSet = normalizeRules(rules)
+  const inactive = (reason) => ({
+    category: 'unknown',
+    confidence: 'unverified',
+    reason,
+    active: false,
+    ruleId: null,
+    ruleVersion: ruleSet.version,
+    student: false,
+  })
+  if (!isPlainObject(coupon)) return inactive('代金券数据无效')
+  const amount = toNumber(coupon.amount)
+  if (!(amount > 0)) return inactive('余额为 0 或无效')
+  const status = text(coupon.status).toLowerCase()
+  if (!status) return inactive('缺少 Status 字段')
+  if (!ACTIVE_COUPON_STATUSES.has(status)) return inactive(`状态不可用：${text(coupon.status)}`)
+  const effective = parseTime(coupon.effective)
+  const expiry = parseTime(coupon.expiry)
+  if (effective === null) return inactive('缺少有效生效时间')
+  if (effective > now) return inactive('尚未生效')
+  if (expiry === null) return inactive('缺少有效到期时间')
+  if (expiry <= now) return inactive('已过期')
+  if (!text(coupon.applicableProducts)) {
+    return { ...inactive('缺少 ApplicableProducts，无法确认百炼适用范围'), active: true }
+  }
+  if (!text(coupon.applicableScenarios)) {
+    return { ...inactive('缺少 ApplicableScenarios，无法确认百炼适用范围'), active: true }
+  }
+  for (const rule of ruleSet.rules) {
+    if (!matchesRule(coupon, rule, now)) continue
+    return {
+      category: rule.category,
+      confidence: 'verified',
+      reason: text(rule.reason) || '匹配已验证的百炼券规则',
+      active: true,
+      ruleId: text(rule.id),
+      ruleVersion: ruleSet.version,
+      student: rule.category === 'bailian' && Boolean(rule.student),
+    }
+  }
+  return { ...inactive('未匹配到已验证的百炼券规则'), active: true }
+}
+
+const sumCouponAmounts = (coupons) =>
+  round2(
+    coupons.reduce((cents, coupon) => {
+      const amount = toNumber(coupon.amount)
+      return cents + Math.round((amount === null ? 0 : amount) * 100)
+    }, 0) / 100,
+  )
+
+const nearestCouponExpiry = (coupons) => {
+  let nearestAt = null
+  let nearestCents = 0
+  for (const coupon of coupons) {
+    const expiry = parseTime(coupon.expiry)
+    if (!Number.isFinite(expiry)) continue
+    const amount = toNumber(coupon.amount)
+    const amountCents = Math.round((amount === null ? 0 : amount) * 100)
+    if (nearestAt === null || expiry < nearestAt) {
+      nearestAt = expiry
+      nearestCents = amountCents
+    } else if (expiry === nearestAt) {
+      nearestCents += amountCents
+    }
+  }
+  return nearestAt === null ? null : { at: new Date(nearestAt).toISOString(), amount: round2(nearestCents / 100) }
+}
+
+export const summarizeCoupons = (coupons, now = Date.now(), rules = COUPON_RULES) => {
+  const ruleSet = normalizeRules(rules)
+  const active = []
+  const bailianCoupons = []
+  const unknownCoupons = []
+  const notBailianCoupons = []
+  for (const coupon of Array.isArray(coupons) ? coupons : []) {
+    const classification = classifyCoupon(coupon, ruleSet, now)
+    if (!classification.active) continue
+    const entry = { ...coupon, classification }
+    active.push(entry)
+    if (classification.category === 'bailian') bailianCoupons.push(entry)
+    else if (classification.category === 'not_bailian') notBailianCoupons.push(entry)
+    else unknownCoupons.push(entry)
+  }
+  const studentCoupons = bailianCoupons.filter((coupon) => coupon.classification.student)
+  const otherBailianCoupons = bailianCoupons.filter((coupon) => !coupon.classification.student)
+  const bailianCouponBalance = sumCouponAmounts(bailianCoupons)
   return {
-    total: round2(total),
-    count: active.length,
+    total: bailianCouponBalance,
+    count: bailianCoupons.length,
     active,
-    nearest: nearestAt === null ? null : { at: new Date(nearestAt).toISOString(), amount: round2(nearestAmount) },
+    activeTotal: sumCouponAmounts(active),
+    activeCount: active.length,
+    bailianCouponBalance,
+    bailianCount: bailianCoupons.length,
+    bailianCoupons,
+    studentCouponBalance: studentCoupons.length ? sumCouponAmounts(studentCoupons) : null,
+    studentCount: studentCoupons.length,
+    studentCoupons,
+    otherBailianCouponBalance: sumCouponAmounts(otherBailianCoupons),
+    otherBailianCount: otherBailianCoupons.length,
+    otherBailianCoupons,
+    unknownCouponBalance: sumCouponAmounts(unknownCoupons),
+    unknownCount: unknownCoupons.length,
+    unknownCoupons,
+    notBailianCouponBalance: sumCouponAmounts(notBailianCoupons),
+    notBailianCount: notBailianCoupons.length,
+    notBailianCoupons,
+    nearest: nearestCouponExpiry(bailianCoupons),
+    rulesVersion: ruleSet.version,
   }
 }
 
