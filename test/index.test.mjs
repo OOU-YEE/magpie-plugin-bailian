@@ -194,7 +194,7 @@ test('buildUsage counts only verified Bailian coupons in the main balance and se
   assert.equal(usage.unknownCouponBalance, 50)
   assert.equal(usage.notBailianCouponBalance, 100)
   assert.equal(usage.accountAvailableAmount, 1234.5)
-  assert.equal(usage.couponRulesVersion, 2)
+  assert.equal(usage.couponRulesVersion, COUPON_RULES.version)
   assert.equal(usage.dataStatus, 'live')
   assert.equal(usage.queriedAt, '2026-12-20T12:00:00.000Z')
   assert.deepEqual(usage.windows.slice(0, 2), [

@@ -285,12 +285,22 @@ test('classifyCoupon verifies the observed student 300 coupon from BSS fields', 
   assert.equal(result.ruleVersion, COUPON_RULES_VERSION)
 })
 
-test('student rule requires the coupon to be granted inside the official campaign window', () => {
-  for (const granted of [null, Date.parse('2027-04-01T00:00:00Z')]) {
+test('student rule applies campaign boundaries in Beijing time', () => {
+  const cases = [
+    { granted: null, student: false },
+    { granted: Date.parse('2025-11-10T23:59:59+08:00'), student: false },
+    { granted: Date.parse('2025-11-11T00:00:00+08:00'), student: true },
+    { granted: Date.parse('2027-03-31T23:59:59+08:00'), student: true },
+    { granted: Date.parse('2027-04-01T00:00:00+08:00'), student: false },
+  ]
+  for (const { granted, student } of cases) {
     const result = classifyCoupon({ ...observedStudentCoupon, granted }, COUPON_RULES, FIXED_NOW)
     assert.equal(result.category, 'bailian')
-    assert.equal(result.student, false)
-    assert.equal(result.ruleId, 'aliyun-generic-or-bailian-payg')
+    assert.equal(result.student, student)
+    assert.equal(
+      result.ruleId,
+      student ? 'student-300-bailian' : 'aliyun-generic-or-bailian-payg',
+    )
   }
 })
 

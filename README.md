@@ -172,14 +172,14 @@ magpie plugin login bailian-billing
 
 ### 券分类规则
 
-分类逻辑在 `bss.mjs` 的 `classifyCoupon()`，规则配置在 `coupon-rules.mjs`。当前规则版本为 `2`，按规则顺序匹配：
+分类逻辑在 `bss.mjs` 的 `classifyCoupon()`，规则配置在 `coupon-rules.mjs`。当前规则版本为 `3`，按规则顺序匹配：
 
-- `student-300-bailian`：`ApplicableProducts` 精确为“通用（不适用商品名单除外）”、`ApplicableScenarios` 包含“阿里云按量付费账单”、`Description` 包含“云工开物学生专属”、`NominalValue` 为 300，且 `GrantedTime` 位于 `2025-11-11` 至 `2027-03-31` 时，归为 `bailian` 并标记 `student: true`，置信度 `verified`。
+- `student-300-bailian`：`ApplicableProducts` 精确为“通用（不适用商品名单除外）”、`ApplicableScenarios` 包含“阿里云按量付费账单”、`Description` 包含“云工开物学生专属”、`NominalValue` 为 300，且 `GrantedTime` 位于北京时间 `2025-11-11 00:00:00` 至 `2027-03-31 23:59:59`（`+08:00`）时，归为 `bailian` 并标记 `student: true`，置信度 `verified`。
 - `aliyun-generic-or-bailian-payg`：`ApplicableProducts` 的产品项精确为“通用”或“通用（不适用商品名单除外）”（避免把“通用型NAS”这类产品名误判为通用券），或包含“百炼”产品名，且 `ApplicableScenarios` 包含“按量付费账单”时，归为 `bailian`，置信度 `verified`。
 - `aliyun-other-products`：`ApplicableProducts` 非空，且既没有上述通用产品项也没有“百炼”产品名时，归为 `not_bailian`，置信度 `verified`。
 - 其他情况，包括缺少 `ApplicableProducts` 或 `ApplicableScenarios`、场景只有“新购”、或没有匹配到已验证规则，一律归为 `unknown`，不计入百炼额度。
 
-规则可以声明 `validFrom` / `validUntil` 控制规则本身的有效时间；匹配条件中的 `grantedFrom` / `grantedUntil` 则按券的 `GrantedTime` 判断领取时间。当前两条通用规则不设截止时间；学生规则按领取时间限定在 `2025-11-11` 至 `2027-03-31`，因此活动结束后，已领取且在有效期内的学生券仍能继续归类。
+规则可以声明 `validFrom` / `validUntil` 控制规则本身的有效时间；匹配条件中的 `grantedFrom` / `grantedUntil` 则按券的 `GrantedTime` 判断领取时间。当前两条通用规则不设截止时间；学生规则按领取时间限定在北京时间 `2025-11-11 00:00:00` 至 `2027-03-31 23:59:59`（`+08:00`），因此活动结束后，已领取且在有效期内的学生券仍能继续归类。
 
 规则来源：
 

@@ -1,4 +1,4 @@
-export const COUPON_RULES_VERSION = 2
+export const COUPON_RULES_VERSION = 3
 
 export const COUPON_RULE_SOURCES = {
   queryCashCoupons:
@@ -25,8 +25,8 @@ export const COUPON_RULES = {
         scenariosAny: ['阿里云按量付费账单'],
         descriptionAny: ['云工开物学生专属'],
         nominalAny: [300],
-        grantedFrom: '2025-11-11T00:00:00Z',
-        grantedUntil: '2027-03-31T23:59:59Z',
+        grantedFrom: '2025-11-11T00:00:00+08:00',
+        grantedUntil: '2027-03-31T23:59:59+08:00',
       },
       reason: 'BSS 返回云工开物学生专属代金券，面额 300 元，适用通用（排除名单除外）并包含按量付费账单',
       sources: [COUPON_RULE_SOURCES.queryCashCoupons, COUPON_RULE_SOURCES.bailianStudentCredit],
