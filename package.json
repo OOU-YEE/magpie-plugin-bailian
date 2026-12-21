@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-bailian",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Bailian Student Edition for Magpie: Alibaba Cloud Bailian chat models, OpenAI-compatible inference, and read-only BSS balance cards with conservative coupon classification and student 300-yuan coupon focus.",
   "repository": {
     "type": "git",
