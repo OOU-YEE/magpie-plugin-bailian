@@ -14,7 +14,9 @@ import {
 import {
   BSS_ENDPOINT,
   BssError,
+  STS_ENDPOINTS,
   queryAccountBalance,
+  queryCallerIdentity,
   queryCashCoupons,
   summarizeCoupons,
 } from './bss.mjs'
@@ -35,11 +37,14 @@ const DISPLAY_NAME = 'Bailian Student Edition'
 const LEGACY_DISPLAY_NAMES = new Set(['Bailian Billing', 'Bailian Complete'])
 const SOURCE = `magpie-plugin-bailian/${pkg.version}`
 const TIMEOUT_MS = 20_000
+const IDENTITY_TIMEOUT_MS = 1_000
 const CACHE_TTL_MS = 60_000
 const RETRY_DELAY_MS = 250
 const MAX_ERROR = 400
 const OAUTH_REFRESH_LEAD_MS = 120_000
 const OAUTH_STS_EARLY_MS = 60_000
+const MAX_BILLING_CACHE_ENTRIES = 128
+const MAX_STS_CACHE_ENTRIES = 64
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -66,7 +71,7 @@ export const normalizeEndpoint = (value) => {
   if (url.username || url.password || url.search || url.hash) {
     throw new Error('BSS endpoint must not contain credentials, a query, or a fragment')
   }
-  return url.origin + '/'
+  return url.origin + url.pathname
 }
 
 const requiredValidator = (what) => (value) => {
@@ -89,10 +94,12 @@ export const scrub = (value, secrets = []) => {
     ? secrets.filter((secret) => typeof secret === 'string' && secret.length >= 4).sort((a, b) => b.length - a.length)
     : []
   for (const secret of list) out = out.split(secret).join('[redacted]')
-  return out.replace(
-    /((?:access[_-]?key[_-]?(?:id|secret)|api[_-]?key|signature|authorization)\s*[=:]\s*)[^\s&,;"']+/gi,
-    '$1[redacted]',
-  )
+  return out
+    .replace(
+      /((?:access[_-]?key[_-]?(?:id|secret)|security[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|token|client[_-]?secret|api[_-]?key|signature|authorization)["']?\s*[=:]\s*["']?)(?:(?:Bearer|Basic)\s+)?[^\s&,;"']+/gi,
+      '$1[redacted]',
+    )
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
 }
 
 const boundedError = (message, secrets) => scrub(message, secrets).slice(0, MAX_ERROR)
@@ -129,6 +136,9 @@ const MSG_OAUTH_NETWORK =
 
 const MSG_OAUTH_INVALID =
   'Alibaba Cloud OAuth returned an unreadable response. Try again later. · 阿里云 OAuth 返回了无法解析的响应，请稍后重试。'
+
+const MSG_OAUTH_TOKEN_REVOKED =
+  'Alibaba Cloud OAuth Access Token was revoked or invalidated on the server before its local expiry. Magpie will try refreshing it; if this persists, sign in again. · 阿里云 OAuth Access Token 已被服务端提前作废或失效（尚未到本地过期时间），Magpie 会尝试刷新；若仍失败请重新授权。'
 
 const MSG_API_AUTH =
   'Bailian rejected this API Key. Sign in again with a valid Bailian API Key. · 百炼 API Key 无效或被拒绝，请重新登录并填写有效 API Key。'
@@ -191,6 +201,9 @@ const describeBssError = (error, secrets = []) => {
 
 const describeOAuthError = (error, secrets = [], stage = 'login') => {
   if (error instanceof OAuthError) {
+    if (stage === 'exchange' && isTokenInvalidError(error)) {
+      return boundedError(MSG_OAUTH_TOKEN_REVOKED + oauthErrorDetail(error), secrets)
+    }
     if (error.kind === 'auth') {
       return boundedError((stage === 'refresh' ? MSG_OAUTH_REFRESH : MSG_OAUTH_LOGIN) + oauthErrorDetail(error), secrets)
     }
@@ -263,9 +276,21 @@ const isoTime = (value) => {
   return Number.isFinite(date.getTime()) ? date.toISOString() : ''
 }
 
-const dateOnly = (value) => {
+const dateOnly = (value, timeZone = 'Asia/Shanghai') => {
   const date = value instanceof Date ? value : new Date(value)
-  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : ''
+  if (!Number.isFinite(date.getTime())) return ''
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .formatToParts(date)
+      .filter((part) => part.type !== 'literal')
+      .map((part) => [part.type, part.value]),
+  )
+  return `${parts.year}-${parts.month}-${parts.day}`
 }
 
 const applyDataStatus = (value, status, at) => {
@@ -320,7 +345,9 @@ export const buildUsage = ({
   const allStudentFacesConfirmed =
     studentCoupons.length > 0 && studentCoupons.every((coupon) => confirmedFace(coupon) !== null)
   const firstStudentTime = (field) => {
-    const times = studentCoupons.map((coupon) => Number(coupon[field])).filter(Number.isFinite)
+    const times = studentCoupons
+      .map((coupon) => (coupon[field] instanceof Date ? coupon[field].getTime() : Number(coupon[field]) || Date.parse(coupon[field])))
+      .filter(Number.isFinite)
     return times.length ? Math.min(...times) : null
   }
   const moneyUnit = currency === 'CNY' || currency === 'RMB' ? '元' : formatMoney(0, currency).unit
@@ -364,7 +391,14 @@ export const buildUsage = ({
         if (coupon.classification.student) continue
         const amount = Number(coupon.amount) > 0 ? Number(coupon.amount) : 0
         const face = Number(coupon.nominal)
-        const limit = round2(Number.isFinite(face) && face > amount ? face : amount)
+        const couponExpiry = typeof coupon.expiry === 'string' ? Date.parse(coupon.expiry) : Number(coupon.expiry)
+        if (!(Number.isFinite(face) && face >= amount && face > 0)) {
+          const parts = [`面额未确认 · 余额 ${formatMoney(amount, currency).text}`]
+          if (Number.isFinite(couponExpiry)) parts.push(`${dateOnly(couponExpiry)} 到期`)
+          windows.push(display('百炼可用代金券', parts.join(' · ')))
+          continue
+        }
+        const limit = round2(face)
         const remaining = Math.min(amount, limit)
         const usedAmount = round2(Math.max(0, limit - remaining))
         const window = {
@@ -375,8 +409,8 @@ export const buildUsage = ({
           unit: moneyUnit,
           aside: true,
         }
-        if (Number.isFinite(coupon.expiry)) {
-          window.runsOutAt = new Date(coupon.expiry).toISOString()
+        if (Number.isFinite(couponExpiry)) {
+          window.runsOutAt = new Date(couponExpiry).toISOString()
           window.runsOut = round2(amount)
         }
         windows.push(window)
@@ -434,10 +468,36 @@ const usageError = (message, secrets, error = null) => ({
   error: boundedError(message, secrets),
   dataStatus: 'error',
   signIn:
-    (error instanceof BssError && error.kind === 'auth') || (error instanceof OAuthError && error.kind === 'auth')
+    (error instanceof BssError && error.kind === 'auth') ||
+    (error instanceof OAuthError && error.kind === 'auth') ||
+    isTokenInvalidError(error)
       ? 'expired'
       : 'kept',
 })
+
+const isTokenInvalidError = (error) =>
+  error instanceof OAuthError &&
+  /invalid_?token|invalid_?grant|invalid_?access_?token|token_?expired|access_?token_?expired/i.test(
+    `${error.oauthCode || ''} ${error.message || ''}`,
+  )
+
+const cacheGet = (map, key) => {
+  if (!map.has(key)) return undefined
+  const value = map.get(key)
+  map.delete(key)
+  map.set(key, value)
+  return value
+}
+
+const cacheSet = (map, key, value, maxEntries) => {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
 
 const bssCredentials = ({ accessKeyId, accessKeySecret, securityToken, endpoint, deps }) => ({
   accessKeyId,
@@ -454,6 +514,33 @@ const bssCredentials = ({ accessKeyId, accessKeySecret, securityToken, endpoint,
 const endpointForSite = (options, siteType) =>
   normalizeEndpoint((options && options.endpoint) || OAUTH_SITES[siteType].defaultEndpoint)
 
+const formatCallerLabel = (identity) => {
+  if (!identity || typeof identity !== 'object') return ''
+  const arn = text(identity.arn)
+  const suffix = arn.startsWith('acs:') ? arn.slice(arn.lastIndexOf(':') + 1) : ''
+  if (suffix) {
+    const clean = suffix.replace(/^(?:user|role|assumed-role)\//, '')
+    if (clean && clean !== suffix) return `RAM · ${clean}`
+  }
+  if (identity.userId) return `Alibaba Cloud · ${identity.userId}`
+  return identity.accountId ? `Alibaba Cloud · ${identity.accountId}` : ''
+}
+
+const markModelsFallback = (models, reason) => {
+  const fallback = { ...models }
+  Object.defineProperty(fallback, Symbol.for('magpie.fellBack'), {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  })
+  Object.defineProperty(fallback, Symbol.for('magpie.fellBackWhy'), {
+    value: reason,
+    enumerable: false,
+    configurable: true,
+  })
+  return fallback
+}
+
 const checkFullSignIn = async ({
   apiKey,
   baseURL,
@@ -463,28 +550,66 @@ const checkFullSignIn = async ({
   securityToken,
   secrets,
   deps,
+  signal,
 }) => {
-  const modelCheck = validateBailianKey(apiKey, {
-    baseURL,
-    fetchImpl: deps.fetchImpl,
-    timeoutMs: deps.timeoutMs,
-    source: SOURCE,
+  const controller = new AbortController()
+  const onOuterAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', onOuterAbort, { once: true })
+  }
+  const credentials = { accessKeyId, accessKeySecret, securityToken, endpoint, deps, signal: controller.signal }
+  const errors = []
+  let notifyFailure = null
+  const failedEarly = new Promise((resolve) => {
+    notifyFailure = resolve
   })
-  const credentials = { accessKeyId, accessKeySecret, securityToken, endpoint, deps }
-  const checks = await Promise.allSettled([
-    modelCheck,
-    queryAccountBalance(credentials, bssCredentials(credentials)),
-    queryCashCoupons(credentials, bssCredentials(credentials)),
-  ])
-  if (checks[0].status === 'rejected') return describeModelsError(checks[0].reason, secrets)
-  const failures = checks
-    .slice(1)
-    .filter((item) => item.status === 'rejected')
-    .map((item) => item.reason)
-  if (!failures.length) return null
-  const authFailure = failures.find((error) => error instanceof BssError && error.kind === 'auth')
-  const permissionFailure = failures.find((error) => error instanceof BssError && error.kind === 'permission')
-  return describeBssError(authFailure || permissionFailure || failures[0], secrets)
+  const track = (label, promise) =>
+    promise.then(
+      (value) => ({ label, ok: true, value }),
+      (reason) => {
+        if (!controller.signal.aborted) {
+          errors.push({ label, reason })
+          controller.abort()
+          notifyFailure()
+        }
+        return { label, ok: false, reason }
+      },
+    )
+  const modelTask = track(
+    'models',
+    validateBailianKey(apiKey, {
+      baseURL,
+      fetchImpl: deps.fetchImpl,
+      timeoutMs: deps.timeoutMs,
+      signal: controller.signal,
+      source: SOURCE,
+    }),
+  )
+  const balanceTask = track(
+    'balance',
+    queryAccountBalance(credentials, { ...bssCredentials(credentials), signal: controller.signal }),
+  )
+  const couponTask = track(
+    'coupons',
+    queryCashCoupons(credentials, { ...bssCredentials(credentials), signal: controller.signal }),
+  )
+  const formatFailure = () => {
+    const modelError = errors.find((item) => item.label === 'models')
+    if (modelError) return describeModelsError(modelError.reason, secrets)
+    const bssErrors = errors.map((item) => item.reason)
+    const authFailure = bssErrors.find((error) => error instanceof BssError && error.kind === 'auth')
+    const permissionFailure = bssErrors.find((error) => error instanceof BssError && error.kind === 'permission')
+    return describeBssError(authFailure || permissionFailure || bssErrors[0], secrets)
+  }
+  try {
+    if (controller.signal.aborted) return signal?.aborted ? MSG_NETWORK : null
+    await Promise.race([Promise.all([modelTask, balanceTask, couponTask]), failedEarly])
+    if (signal?.aborted) return MSG_NETWORK
+    return errors.length ? formatFailure() : null
+  } finally {
+    if (signal) signal.removeEventListener('abort', onOuterAbort)
+  }
 }
 
 const authorize = async (inputs, options, deps, { billing = true } = {}) => {
@@ -598,7 +723,8 @@ const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
       ports: deps.oauthPorts,
       timeoutMs: deps.loginTimeoutMs,
       signal: signInSignal,
-      complete: async (code, redirectUri) => {
+      complete: async (code, redirectUri, callbackSignal) => {
+        const cancelled = { type: 'failed', error: 'Alibaba Cloud OAuth sign-in was cancelled. · 阿里云 OAuth 登录已取消。' }
         let tokens
         try {
           tokens = await exchangeAuthorizationCode({
@@ -608,12 +734,15 @@ const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
             redirectUri,
             fetchImpl: deps.fetchImpl,
             timeoutMs: deps.timeoutMs,
+            signal: callbackSignal,
             now: deps.now(),
             userAgent: SOURCE,
           })
         } catch (error) {
+          if (callbackSignal?.aborted) return cancelled
           return { type: 'failed', error: describeOAuthError(error, secrets) }
         }
+        if (callbackSignal?.aborted) return cancelled
         secrets.push(tokens.accessToken, tokens.refreshToken)
 
         let sts
@@ -623,35 +752,80 @@ const makeOAuthAuthorize = (options, deps) => async (inputs, context = {}) => {
             accessToken: tokens.accessToken,
             fetchImpl: deps.fetchImpl,
             timeoutMs: deps.timeoutMs,
+            signal: callbackSignal,
             userAgent: SOURCE,
           })
         } catch (error) {
+          if (callbackSignal?.aborted) return cancelled
           return { type: 'failed', error: describeOAuthError(error, secrets) }
         }
+        if (callbackSignal?.aborted) return cancelled
         secrets.push(sts.accessKeyId, sts.accessKeySecret, sts.securityToken)
 
-        const billingError = await checkFullSignIn({
-          apiKey,
-          baseURL,
-          endpoint,
-          accessKeyId: sts.accessKeyId,
-          accessKeySecret: sts.accessKeySecret,
-          securityToken: sts.securityToken,
-          secrets,
-          deps,
-        })
-        if (billingError) return { type: 'failed', error: billingError }
+        const identityController = new AbortController()
+        const onCallbackAbort = () => identityController.abort()
+        if (callbackSignal) {
+          if (callbackSignal.aborted) identityController.abort()
+          else callbackSignal.addEventListener('abort', onCallbackAbort, { once: true })
+        }
+        const identityPromise = queryCallerIdentity(
+          {
+            accessKeyId: sts.accessKeyId,
+            accessKeySecret: sts.accessKeySecret,
+            securityToken: sts.securityToken,
+          },
+          {
+            endpoint: STS_ENDPOINTS[siteType],
+            fetchImpl: deps.fetchImpl,
+            timeoutMs: Math.min(
+              Number(deps.identityTimeoutMs) || IDENTITY_TIMEOUT_MS,
+              deps.timeoutMs || IDENTITY_TIMEOUT_MS,
+            ),
+            signal: identityController.signal,
+            now: deps.now(),
+          },
+        ).catch(() => null)
 
+        let callerIdentity = null
+        let settled = false
+        try {
+          const billingError = await checkFullSignIn({
+            apiKey,
+            baseURL,
+            endpoint,
+            accessKeyId: sts.accessKeyId,
+            accessKeySecret: sts.accessKeySecret,
+            securityToken: sts.securityToken,
+            secrets,
+            deps,
+            signal: callbackSignal,
+          })
+          if (callbackSignal?.aborted) return cancelled
+          if (billingError) return { type: 'failed', error: billingError }
+
+          callerIdentity = await identityPromise
+          if (callbackSignal?.aborted) return cancelled
+          settled = true
+        } finally {
+          if (callbackSignal) callbackSignal.removeEventListener('abort', onCallbackAbort)
+          if (!settled) identityController.abort()
+        }
+
+        const userLabel = formatCallerLabel(callerIdentity)
         const credential = {
           type: 'success',
           access: tokens.accessToken,
           expires: tokens.expiresAt,
+          ...(callerIdentity && (callerIdentity.userId || callerIdentity.accountId)
+            ? { accountId: callerIdentity.userId || callerIdentity.accountId }
+            : {}),
           metadata: {
             mode: 'oauth',
             apiKey,
             baseURL,
             endpoint,
             oauthSiteType: siteType,
+            ...(userLabel ? { userLabel } : {}),
           },
         }
         if (tokens.refreshToken) credential.refresh = tokens.refreshToken
@@ -849,13 +1023,17 @@ const makeModels = (options, deps) => async (provider, ctx) => {
       fetchImpl: deps.fetchImpl,
       timeoutMs: deps.timeoutMs,
       source: SOURCE,
+      now: deps.now,
+      ...(options && options.modelsDev !== undefined ? { modelsDev: options.modelsDev } : {}),
+      ...(options && options.modelsDevPath ? { modelsDevPath: options.modelsDevPath } : {}),
     })
-    return Object.keys(live).length ? live : previous
+    return live
   } catch (error) {
     if (error instanceof BailianModelsError && (error.kind === 'auth' || error.kind === 'permission')) {
       throw Object.assign(new Error(describeModelsError(error, [model.apiKey])), { signIn: 'expired' })
     }
-    return previous
+    const reason = error && error.message ? describeModelsError(error, [model.apiKey]) : '百炼模型列表刷新失败，已保留上次列表。'
+    return markModelsFallback(previous, reason)
   }
 }
 
@@ -872,19 +1050,42 @@ const readBillingCard = async ({
   now,
 }) => {
   if (deps.cacheTtlMs > 0) {
-    const hit = cache.get(cacheKey)
+    const hit = cacheGet(cache, cacheKey)
     if (hit && now - hit.at < deps.cacheTtlMs) return applyDataStatus(hit.value, 'cached', hit.at)
+    if (hit) cache.delete(cacheKey)
   }
 
   const signed = { ...credentials, endpoint, deps }
-  const [balanceResult, couponResult] = await Promise.allSettled([
-    queryAccountBalance(signed, bssCredentials(signed)),
-    queryCashCoupons(signed, bssCredentials(signed)),
-  ])
+  const controller = new AbortController()
+  let notifyBalanceFailure = null
+  const balanceFailedEarly = new Promise((resolve) => {
+    notifyBalanceFailure = resolve
+  })
+  const balanceResultPromise = queryAccountBalance(signed, {
+    ...bssCredentials(signed),
+    signal: controller.signal,
+  }).then(
+    (value) => ({ status: 'fulfilled', value }),
+    (reason) => {
+      notifyBalanceFailure()
+      return { status: 'rejected', reason }
+    },
+  )
+  const couponResultPromise = queryCashCoupons(signed, {
+    ...bssCredentials(signed),
+    signal: controller.signal,
+  }).then(
+    (value) => ({ status: 'fulfilled', value }),
+    (reason) => ({ status: 'rejected', reason }),
+  )
+  await Promise.race([Promise.all([balanceResultPromise, couponResultPromise]), balanceFailedEarly])
+  const balanceResult = await balanceResultPromise
   if (balanceResult.status === 'rejected') {
+    controller.abort()
     const error = balanceResult.reason
     return usageError(describeBssError(error, secrets), secrets, error)
   }
+  const couponResult = await couponResultPromise
 
   let coupons = null
   let couponError = null
@@ -903,15 +1104,18 @@ const readBillingCard = async ({
     dataStatus: 'live',
     queriedAt: now,
   })
-  if (!couponError && deps.cacheTtlMs > 0) cache.set(cacheKey, { at: now, value })
+  if (!couponError && deps.cacheTtlMs > 0) cacheSet(cache, cacheKey, { at: now, value }, MAX_BILLING_CACHE_ENTRIES)
   return value
 }
 
-const readOAuthSts = async ({ siteType, accessToken, deps, stsCache }) => {
+const readOAuthSts = async ({ siteType, accessToken, deps, stsCache, force = false }) => {
   const now = deps.now()
   const key = cacheKeyFor('sts', siteType, accessToken)
-  const hit = stsCache.get(key)
-  if (hit && hit.expiration - now > OAUTH_STS_EARLY_MS) return hit
+  if (!force) {
+    const hit = cacheGet(stsCache, key)
+    if (hit && hit.expiration - now > OAUTH_STS_EARLY_MS) return hit
+    if (hit) stsCache.delete(key)
+  }
   const sts = await exchangeOAuthForSts({
     siteType,
     accessToken,
@@ -919,7 +1123,11 @@ const readOAuthSts = async ({ siteType, accessToken, deps, stsCache }) => {
     timeoutMs: deps.timeoutMs,
     userAgent: SOURCE,
   })
-  stsCache.set(key, sts)
+  const time = deps.now()
+  for (const [entryKey, entry] of stsCache) {
+    if (!entry || entry.expiration - time <= OAUTH_STS_EARLY_MS) stsCache.delete(entryKey)
+  }
+  cacheSet(stsCache, key, sts, MAX_STS_CACHE_ENTRIES)
   return sts
 }
 
@@ -954,31 +1162,55 @@ const makeUsage = (options, deps, cache, stsCache = new Map()) => async (getAuth
     const now = deps.now()
     const cacheKey = cacheKeyFor('oauth', siteType, endpoint, accessToken)
     if (deps.cacheTtlMs > 0) {
-      const hit = cache.get(cacheKey)
+      const hit = cacheGet(cache, cacheKey)
       if (hit && now - hit.at < deps.cacheTtlMs) return applyDataStatus(hit.value, 'cached', hit.at)
+      if (hit) cache.delete(cacheKey)
     }
 
     let sts
     try {
       sts = await readOAuthSts({ siteType, accessToken, deps, stsCache })
     } catch (error) {
+      if (isTokenInvalidError(error)) {
+        return usageError(MSG_OAUTH_TOKEN_REVOKED + oauthErrorDetail(error), secrets, error)
+      }
       return usageError(describeOAuthError(error, secrets, 'exchange'), secrets, error)
     }
     secrets.push(sts.accessKeyId, sts.accessKeySecret, sts.securityToken)
-    return readBillingCard({
-      credentials: {
-        accessKeyId: sts.accessKeyId,
-        accessKeySecret: sts.accessKeySecret,
-        securityToken: sts.securityToken,
-      },
-      secrets,
-      user: 'Alibaba Cloud OAuth',
-      endpoint,
-      deps,
-      cache,
-      cacheKey,
-      now,
+    const readCard = (stsCredentials) =>
+      readBillingCard({
+        credentials: stsCredentials,
+        secrets,
+        user: text(meta.userLabel) || 'Alibaba Cloud OAuth',
+        endpoint,
+        deps,
+        cache,
+        cacheKey,
+        now,
+      })
+    const card = await readCard({
+      accessKeyId: sts.accessKeyId,
+      accessKeySecret: sts.accessKeySecret,
+      securityToken: sts.securityToken,
     })
+    if (card.dataStatus === 'error' && card.signIn === 'expired') {
+      cache.delete(cacheKey)
+      stsCache.delete(cacheKeyFor('sts', siteType, accessToken))
+      try {
+        const refreshed = await readOAuthSts({ siteType, accessToken, deps, stsCache, force: true })
+        if (refreshed.accessKeyId !== sts.accessKeyId || refreshed.expiration !== sts.expiration) {
+          secrets.push(refreshed.accessKeyId, refreshed.accessKeySecret, refreshed.securityToken)
+          return readCard({
+            accessKeyId: refreshed.accessKeyId,
+            accessKeySecret: refreshed.accessKeySecret,
+            securityToken: refreshed.securityToken,
+          })
+        }
+      } catch {
+        // Keep the original billing card result when the retry exchange fails.
+      }
+    }
+    return card
   }
 
   const accessKeyId = normalizeAccessKeyId(meta.accessKeyId)
@@ -1049,6 +1281,7 @@ export const _internal = {
   DEFAULT_BASE_URL,
   NPM,
   TIMEOUT_MS,
+  IDENTITY_TIMEOUT_MS,
   CACHE_TTL_MS,
   OAUTH_REFRESH_LEAD_MS,
   normalizeEndpoint,
@@ -1059,6 +1292,8 @@ export const _internal = {
   maskAccessKeyId,
   scrub,
   boundedError,
+  dateOnly,
+  formatCallerLabel,
   describeBssError,
   describeModelsError,
   formatMoney,
@@ -1069,6 +1304,7 @@ export const _internal = {
   refreshOAuthCredential,
   makeLoginMethods,
   makeUsage,
+  readOAuthSts,
   modelAuthFrom,
   makeConfig,
   makeLoader,

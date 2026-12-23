@@ -1,3 +1,6 @@
+import os from 'node:os'
+import path from 'node:path'
+
 export const DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 export const NPM = '@ai-sdk/openai-compatible'
 
@@ -5,6 +8,73 @@ const DEFAULT_TIMEOUT_MS = 20_000
 const PAGE_LIMIT = 100
 const MAX_PAGES = 20
 const MAX_BODY = 1 << 20
+const METADATA_CACHE_TTL_MS = 60 * 60_000
+
+const METADATA_PROVIDERS = Object.freeze([
+  { id: 'alibaba-cn', host: 'dashscope.aliyuncs.com' },
+  { id: 'alibaba', host: 'dashscope-intl.aliyuncs.com' },
+])
+
+// models.dev's catalog on disk is already kept in sync by Magpie. Merge it as
+// metadata only: model ids always come from the account's live /models list.
+const defaultModelsDevPath = () => {
+  const cacheHome = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache')
+  return path.join(cacheHome, 'magpie', 'models.json')
+}
+
+export const readModelsDevCatalog = async (catalogFile) => {
+  let stat = null
+  try {
+    const fs = await import('node:fs/promises')
+    stat = await fs.stat(catalogFile)
+  } catch {
+    return null
+  }
+  if (!stat.isFile() || stat.size > 64 << 20) return null
+  try {
+    const fs = await import('node:fs/promises')
+    const parsed = JSON.parse(await fs.readFile(catalogFile, 'utf8'))
+    if (!isPlainObject(parsed)) return null
+    const catalog = {}
+    for (const { id, host } of METADATA_PROVIDERS) {
+      const entry = parsed[id]
+      if (isPlainObject(entry) && isPlainObject(entry.models)) catalog[id] = { host, models: entry.models }
+    }
+    return Object.keys(catalog).length ? catalog : null
+  } catch {
+    return null
+  }
+}
+
+const modelsDevCache = new Map()
+const modelsDevInflight = new Map()
+
+export const loadModelsDevCatalog = async (options = {}) => {
+  const now = typeof options.now === 'function' ? options.now() : Date.now()
+  if (options.modelsDev !== undefined) return options.modelsDev
+  const ttl = options.modelsDevTtlMs ?? METADATA_CACHE_TTL_MS
+  const file = options.modelsDevPath || defaultModelsDevPath()
+  const cached = modelsDevCache.get(file)
+  if (cached && now - cached.at < ttl) return cached.value
+  if (modelsDevCache.size > 16) {
+    for (const [key, entry] of modelsDevCache) {
+      if (now - entry.at >= ttl || modelsDevCache.size > 32) modelsDevCache.delete(key)
+    }
+  }
+  if (modelsDevInflight.has(file)) return modelsDevInflight.get(file)
+  const task = (async () => {
+    try {
+      const catalog = file ? await readModelsDevCatalog(file) : null
+      // Do not cache a missing/unreadable catalog: the file may appear shortly.
+      if (catalog) modelsDevCache.set(file, { at: now, value: catalog })
+      return catalog
+    } finally {
+      modelsDevInflight.delete(file)
+    }
+  })()
+  modelsDevInflight.set(file, task)
+  return task
+}
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -46,6 +116,67 @@ const timeoutSignal = (ms) => {
   return { signal: controller.signal, dispose: () => clearTimeout(timer) }
 }
 
+const combineSignals = (a, b) => {
+  if (!b) return a
+  if (a.aborted) return a
+  if (b.aborted) return b
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return AbortSignal.any([a, b])
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  a.addEventListener('abort', onAbort, { once: true })
+  b.addEventListener('abort', onAbort, { once: true })
+  return controller.signal
+}
+
+const readBodyText = async (response, maxBytes, abort) => {
+  const headers = response && response.headers
+  const lengthHeader = headers && typeof headers.get === 'function' ? headers.get('content-length') : null
+  if (lengthHeader !== null && lengthHeader !== '') {
+    const declared = Number(lengthHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      abort()
+      try { await response.body?.cancel?.() } catch {}
+      throw new BailianModelsError('Bailian /models response exceeded size limit', { kind: 'invalid', code: 'BodyTooLarge' })
+    }
+  }
+  const body = response && response.body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value && value.byteLength) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            abort()
+            try { await reader.cancel() } catch {}
+            throw new BailianModelsError('Bailian /models response exceeded size limit', {
+              kind: 'invalid',
+              code: 'BodyTooLarge',
+            })
+          }
+          chunks.push(Buffer.from(value.buffer || value, value.byteOffset || 0, value.byteLength))
+        }
+      }
+    } finally {
+      try { reader.releaseLock() } catch {}
+    }
+    return Buffer.concat(chunks, total).toString('utf8')
+  }
+  const raw = await response.text()
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    abort()
+    throw new BailianModelsError('Bailian /models response exceeded size limit', {
+      kind: 'invalid',
+      code: 'BodyTooLarge',
+    })
+  }
+  return raw
+}
+
 const requestModelsPage = async ({
   apiKey,
   baseURL,
@@ -53,6 +184,7 @@ const requestModelsPage = async ({
   after = '',
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal,
   source = '',
 }) => {
   const key = text(apiKey)
@@ -77,12 +209,21 @@ const requestModelsPage = async ({
   let response = null
   let raw = ''
   let timeout = null
+  const localAbort = new AbortController()
   try {
     timeout = timeoutSignal(timeoutMs)
-    response = await fetchImpl(url, { method: 'GET', headers, signal: timeout.signal })
-    raw = await response.text()
+    const combined = combineSignals(combineSignals(timeout.signal, signal), localAbort.signal)
+    response = await fetchImpl(url, { method: 'GET', headers, signal: combined })
+    raw = await readBodyText(response, MAX_BODY, () => localAbort.abort())
   } catch (error) {
+    if (error instanceof BailianModelsError && error.code === 'BodyTooLarge') throw error
     const cause = error && error.cause
+      if (signal && signal.aborted) {
+        throw new BailianModelsError('Bailian model listing was cancelled', {
+          kind: 'network',
+          code: 'Aborted',
+        })
+      }
     const detail = [
       error && error.message,
       cause && (cause.code || cause.message) ? [cause.code, cause.message].filter(Boolean).join(' ') : '',
@@ -99,7 +240,7 @@ const requestModelsPage = async ({
     if (timeout && typeof timeout.dispose === 'function') timeout.dispose()
   }
 
-  if (!Number.isFinite(response.status) || raw.length > MAX_BODY) {
+  if (!Number.isFinite(response.status)) {
     throw new BailianModelsError('Bailian /models returned an invalid response', {
       kind: 'invalid',
       code: 'InvalidResponse',
@@ -203,7 +344,7 @@ export const isReasoningModel = (id) => {
 
 const isToolModel = (id) => {
   if (typeof id !== 'string' || !id) return false
-  return !/(?:^|[-_/.])(?:qwen-long|qwen-mt-(?:plus|flash|lite|uni)|qwen-vl-ocr|qwen-plus-character|qwen-flash-character|tongyi-intent-detect-v3)(?:$|[-_/.])|(?:^|[-_/.])ocr(?:$|[-_/.])/i.test(
+  return !/(?:^|[-_/.])(?:qwen-mt-(?:plus|flash|lite|uni)|qwen-vl-ocr|qwen-plus-character|qwen-flash-character|tongyi-intent-detect-v3)(?:$|[-_/.])|(?:^|[-_/.])ocr(?:$|[-_/.])/i.test(
     id,
   )
 }
@@ -254,52 +395,140 @@ const modelLimit = (id) => {
   return { context: 131_072, output: 32_768 }
 }
 
+const metadataFor = (id, catalog, baseURL) => {
+  if (!isPlainObject(catalog)) return null
+  let host = ''
+  try {
+    host = new URL(baseURL).hostname
+  } catch {
+    host = ''
+  }
+  const preferred = METADATA_PROVIDERS.find((p) => host === p.host || host.endsWith('.' + p.host))
+  const sources = preferred
+    ? [preferred.id, ...METADATA_PROVIDERS.map((p) => p.id).filter((x) => x !== preferred.id)]
+    : METADATA_PROVIDERS.map((p) => p.id)
+  for (const providerId of sources) {
+    const models = catalog[providerId]?.models
+    if (!isPlainObject(models)) continue
+    const meta = models[id] || Object.values(models).find((m) => isPlainObject(m) && (m.canonical_model_id || '').split('/').pop() === id)
+    if (isPlainObject(meta)) return meta
+  }
+  return null
+}
+
+const positiveInt = (value) => (Number.isFinite(value) && value > 0 ? Math.floor(value) : 0)
+const MODALITY_KEYS = ['text', 'image', 'audio', 'video', 'pdf']
+
+const modalitiesFromMeta = (list, fallback) => {
+  const out = { ...fallback }
+  if (Array.isArray(list)) {
+    for (const key of MODALITY_KEYS) {
+      if (list.includes(key)) out[key] = true
+    }
+  }
+  return out
+}
+
+const modelTag = (limit, vision, reasoning) => {
+  if (limit.context >= 1_000_000) return '1M ctx'
+  if (vision) return 'vision'
+  if (reasoning) return 'thinking'
+  return ''
+}
+
+const effortVariants = (levels) => Object.fromEntries(levels.map((level) => [level, { reasoningEffort: level }]))
+
+// Only levels documented by Bailian Chat Completions `reasoning_effort` for the
+// given family; other hybrid models rely on enable_thinking and are left empty.
+const reasoningVariants = (id) => {
+  const leaf = id.toLowerCase().split('/').pop()
+  if (/^qwen4-(?:max|35b-a3b)(?:$|[-_.])/.test(leaf)) {
+    return effortVariants(['none', 'low', 'medium', 'high', 'xhigh'])
+  }
+  if (/^qwen3\.(?:8|6)-(?:max|flash|2\.4t-a95b|27b|omni-flash)(?:$|[-_.])/.test(leaf)) {
+    return effortVariants(['none', 'low', 'medium', 'xhigh'])
+  }
+  if (/^glm-(?:5(?:\.[1-4])?|5\.3-(?:prime|flash|flashx))(?:$|[-_.])/.test(leaf)) {
+    return effortVariants(['low', 'high', 'max'])
+  }
+  if (/^deepseek-v4-(?:pro|flash)(?:$|[-_.])/.test(leaf)) {
+    return effortVariants(['high', 'max'])
+  }
+  if (!id.toLowerCase().includes('kimi/') && /^kimi-k3\.1-pro(?:$|[-_.])/.test(leaf)) {
+    return effortVariants(['low', 'medium', 'high', 'max'])
+  }
+  return {}
+}
+
 const createdDate = (value) => {
+  const toIsoDate = (ms) => {
+    const date = new Date(ms)
+    return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : ''
+  }
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value < 1e11 ? value * 1000 : value
-    return new Date(ms).toISOString().slice(0, 10)
+    return toIsoDate(ms)
   }
   if (typeof value === 'string' && value.trim()) {
     const numeric = Number(value)
     if (Number.isFinite(numeric) && numeric > 0) {
       const ms = numeric < 1e11 ? numeric * 1000 : numeric
-      return new Date(ms).toISOString().slice(0, 10)
+      return toIsoDate(ms)
     }
     const parsed = Date.parse(value)
-    if (Number.isFinite(parsed)) return new Date(parsed).toISOString().slice(0, 10)
+    if (Number.isFinite(parsed)) return toIsoDate(parsed)
   }
   return ''
 }
 
-export const modelFromRow = (row, { baseURL = DEFAULT_BASE_URL } = {}) => {
+export const modelFromRow = (row, options = {}) => {
   if (!isPlainObject(row)) return null
   const id = text(row.id)
   if (!id || isNonChatModel(id)) return null
+  const { baseURL = DEFAULT_BASE_URL } = options
   const url = normalizeBaseURL(baseURL)
-  const vision = isVisionModel(id)
-  const reasoning = isReasoningModel(id)
-  const toolcall = isToolModel(id)
-  const limit = modelLimit(id)
+  const meta = metadataFor(id, options.catalog, url)
+  const metaInput = isPlainObject(meta?.modalities) && Array.isArray(meta.modalities.input) ? meta.modalities.input : null
+  const vision = meta
+    ? typeof meta.attachment === 'boolean'
+      ? meta.attachment || Boolean(metaInput?.includes('image'))
+      : Boolean(metaInput?.includes('image')) || isVisionModel(id)
+    : isVisionModel(id)
+  const reasoning = meta && typeof meta.reasoning === 'boolean' ? meta.reasoning : isReasoningModel(id)
+  const toolcall = meta && typeof meta.tool_call === 'boolean' ? meta.tool_call : isToolModel(id)
+  const inferredLimit = modelLimit(id)
+  const limit = {
+    context: positiveInt(meta?.limit?.context) || inferredLimit.context,
+    output: positiveInt(meta?.limit?.output) || inferredLimit.output,
+  }
+  const variants = reasoningVariants(id)
+  const tag = modelTag(limit, vision, reasoning)
   return {
     id,
-    name: text(row.display_name) || text(row.name) || id,
+    name: text(row.display_name) || text(row.name) || text(meta?.name) || id,
     api: { id, url, npm: NPM },
     status: 'active',
     headers: {},
     options: {},
-    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit,
     capabilities: {
-      temperature: true,
+      temperature: meta && typeof meta.temperature === 'boolean' ? meta.temperature : true,
       reasoning,
       attachment: vision,
       toolcall,
-      input: { text: true, image: vision, audio: false, video: false, pdf: false },
+      input: modalitiesFromMeta(metaInput, {
+        text: true,
+        image: vision,
+        audio: false,
+        video: false,
+        pdf: false,
+      }),
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },
     release_date: createdDate(row.created ?? row.created_at ?? row.release_date),
-    variants: {},
+    variants,
+    ...(tag ? { tag } : {}),
   }
 }
 
@@ -314,5 +543,7 @@ export const modelsFromRows = (rows, options = {}) => {
 
 export const fetchBailianModels = async (apiKey, options = {}) => {
   const rows = await fetchBailianModelRows(apiKey, options)
-  return modelsFromRows(rows, { baseURL: normalizeBaseURL(options.baseURL) })
+  const baseURL = normalizeBaseURL(options.baseURL)
+  const catalog = await loadModelsDevCatalog(options)
+  return modelsFromRows(rows, { baseURL, catalog })
 }

@@ -371,3 +371,99 @@ test('local OAuth callback rejects concurrent completion requests', async () => 
   assert.equal(first.status, 200)
   assert.equal((await callback.result).code, 'first')
 })
+
+test('local OAuth callback reports a non-default timeout duration accurately', async () => {
+  let fireTimer = null
+  const handles = new Set()
+  const callback = await startOAuthCallback({
+    state: 'timeout-state',
+    ports: [0],
+    timeoutMs: 90_000,
+    setTimer: (fn, ms) => {
+      if (ms === 90_000) {
+        fireTimer = fn
+        const fake = { fake: true }
+        handles.add(fake)
+        return fake
+      }
+      const real = setTimeout(fn, ms)
+      handles.add(real)
+      return real
+    },
+    clearTimer: (timer) => {
+      handles.delete(timer)
+      clearTimeout(timer)
+    },
+    complete: async () => ({ type: 'success' }),
+  })
+  fireTimer()
+  const result = await callback.result
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /90 seconds/)
+  assert.match(result.error, /90 秒/)
+})
+
+test('local OAuth callback aborts in-flight complete work on timeout or cancel', async () => {
+  let startedResolve
+  let sawAborted = false
+  const started = new Promise((resolve) => {
+    startedResolve = resolve
+  })
+  const callback = await startOAuthCallback({
+    state: 'abort-state',
+    ports: [0],
+    timeoutMs: 60_000,
+    complete: async (_code, _uri, signal) => {
+      signal.addEventListener('abort', () => {
+        sawAborted = true
+      })
+      startedResolve()
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve({ type: 'failed', error: 'aborted' }), { once: true })
+      })
+    },
+  })
+  const requestPromise = fetch(callback.redirectUri + '?code=abc&state=abort-state').catch(() => null)
+  await started
+  callback.cancel()
+  const result = await callback.result
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /cancelled/i)
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(sawAborted, true)
+  await requestPromise
+})
+
+test('OAuth requestJson rejects oversized token responses via Content-Length and stream bytes', async () => {
+  await assert.rejects(
+    () =>
+      exchangeAuthorizationCode({
+        siteType: 'CN',
+        code: 'abc',
+        codeVerifier: 'verifier',
+        redirectUri: 'http://127.0.0.1:12345/cli/callback',
+        fetchImpl: async () =>
+          new Response('{}', { status: 200, headers: { 'content-length': String(2 * 1024 * 1024) } }),
+      }),
+    (error) => error instanceof OAuthError && error.oauthCode === 'BodyTooLarge' && error.retryable === false,
+  )
+})
+
+test('local OAuth callback delivers full callback page without force-closing its connection early', async () => {
+  const callback = await startOAuthCallback({
+    state: 'graceful-state',
+    ports: [0],
+    timeoutMs: 5_000,
+    complete: async () => ({ type: 'success' }),
+  })
+  const started = performance.now()
+  const response = await fetch(callback.redirectUri + '?code=graceful-code&state=graceful-state')
+  const html = await response.text()
+  assert.equal(response.status, 200)
+  assert.match(html, /Authorization successful/)
+  assert.match(html, /授权成功/)
+  assert.ok(html.trim().endsWith('</html>'))
+  assert.ok(performance.now() - started < 1000, 'callback page should complete immediately without 20ms teardown race')
+  const result = await callback.result
+  assert.equal(result.type, 'success')
+})

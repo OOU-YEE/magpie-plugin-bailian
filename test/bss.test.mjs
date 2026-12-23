@@ -512,6 +512,63 @@ test('callBss signs each retry with a fresh signature nonce', async () => {
   assert.notEqual(nonces[0], nonces[1])
 })
 
+test('callBss refreshes nonce and timestamp on retry even when initial nonce is supplied', async () => {
+  const seen = []
+  const nowValues = [FIXED_NOW, FIXED_NOW + 3_000]
+  const body = await callBss({
+    action: 'QueryAccountBalance',
+    accessKeyId: TEST_AK,
+    accessKeySecret: TEST_SECRET,
+    now: () => nowValues.shift(),
+    nonce: FIXED_NONCE,
+    retryDelayMs: 0,
+    fetchImpl: async (url) => {
+      const u = new URL(String(url))
+      seen.push({ nonce: u.searchParams.get('SignatureNonce'), ts: u.searchParams.get('Timestamp') })
+      if (seen.length === 1) return jsonResponse({ Code: 'InternalError', Success: false }, 500)
+      return jsonResponse(balanceBody)
+    },
+  })
+  assert.equal(body.Success, true)
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].nonce, FIXED_NONCE)
+  assert.notEqual(seen[1].nonce, FIXED_NONCE)
+  assert.notEqual(seen[0].ts, seen[1].ts)
+})
+
+test('callBss honors Retry-After seconds on HTTP 429 with an upper bound', async () => {
+  const originalSetTimeout = globalThis.setTimeout
+  const delays = []
+  globalThis.setTimeout = (fn, ms) => {
+    delays.push(ms)
+    return originalSetTimeout(fn, 0)
+  }
+  try {
+    let calls = 0
+    const body = await callBss({
+      action: 'QueryAccountBalance',
+      accessKeyId: TEST_AK,
+      accessKeySecret: TEST_SECRET,
+      retryDelayMs: 250,
+      fetchImpl: async () => {
+        calls += 1
+        if (calls === 1) {
+          return new Response(JSON.stringify({ Code: 'Throttling', Message: 'slow down' }), {
+            status: 429,
+            headers: { 'retry-after': '2', 'content-type': 'application/json' },
+          })
+        }
+        return jsonResponse(balanceBody)
+      },
+    })
+    assert.equal(body.Success, true)
+    assert.equal(calls, 2)
+    assert.ok(delays.includes(2000), `expected a 2000ms backoff, got ${JSON.stringify(delays)}`)
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+  }
+})
+
 test('non-retryable auth errors only make one request', async () => {
   let calls = 0
   await assert.rejects(
@@ -531,6 +588,85 @@ test('non-retryable auth errors only make one request', async () => {
     (error) => error.kind === 'auth',
   )
   assert.equal(calls, 1)
+})
+
+test('callBss computes HTTP-date Retry-After against injected now', async () => {
+  const originalSetTimeout = globalThis.setTimeout
+  const delays = []
+  globalThis.setTimeout = (fn, ms) => {
+    delays.push(ms)
+    return originalSetTimeout(fn, 0)
+  }
+  try {
+    let calls = 0
+    await callBss({
+      action: 'QueryAccountBalance',
+      accessKeyId: TEST_AK,
+      accessKeySecret: TEST_SECRET,
+      now: FIXED_NOW,
+      retryDelayMs: 250,
+      fetchImpl: async () => {
+        calls += 1
+        if (calls === 1) {
+          return new Response(JSON.stringify({ Code: 'Throttling', Message: 'slow down' }), {
+            status: 429,
+            headers: { 'retry-after': new Date(FIXED_NOW + 1500).toUTCString(), 'content-type': 'application/json' },
+          })
+        }
+        return jsonResponse(balanceBody)
+      },
+    })
+    // toUTCString rounds down to whole seconds: 1500ms ahead -> 1000ms or 2000ms boundary
+    assert.ok(delays.some((ms) => ms >= 1000 && ms <= 2000), `unexpected delays ${JSON.stringify(delays)}`)
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+  }
+})
+
+test('callBss aborts oversized BSS responses from Content-Length or stream bytes', async () => {
+  await assert.rejects(
+    () =>
+      callBss({
+        action: 'QueryAccountBalance',
+        accessKeyId: TEST_AK,
+        accessKeySecret: TEST_SECRET,
+        retry: false,
+        fetchImpl: async () =>
+          new Response('{}', { status: 200, headers: { 'content-length': String(2 * 1024 * 1024) } }),
+      }),
+    (error) => error instanceof BssError && error.code === 'BodyTooLarge' && error.retryable === false,
+  )
+})
+
+test('callBss aborts Retry-After backoff immediately when signal is aborted', async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const started = performance.now()
+  const timer = setTimeout(() => controller.abort(), 50)
+  try {
+    await assert.rejects(
+      () =>
+        callBss({
+          action: 'QueryAccountBalance',
+          accessKeyId: TEST_AK,
+          accessKeySecret: TEST_SECRET,
+          signal: controller.signal,
+          retryDelayMs: 250,
+          fetchImpl: async () => {
+            calls += 1
+            return new Response(JSON.stringify({ Code: 'Throttling', Message: 'slow down' }), {
+              status: 429,
+              headers: { 'retry-after': '2', 'content-type': 'application/json' },
+            })
+          },
+        }),
+      (error) => error instanceof BssError && error.code === 'Aborted' && error.retryable === false,
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+  assert.equal(calls, 1)
+  assert.ok(performance.now() - started < 500)
 })
 
 test('normalizeCoupons accepts a single-coupon object wrapper', () => {

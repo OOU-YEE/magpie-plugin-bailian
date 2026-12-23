@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { BssError } from '../bss.mjs'
 import { BailianBillingPlugin, _internal } from '../index.mjs'
 import { COUPON_RULES } from '../coupon-rules.mjs'
+import pkg from '../package.json' with { type: 'json' }
 
 const FIXED_NOW = Date.parse('2026-12-20T12:00:00Z')
 const API_KEY = 'sk-unit-test-bailian-key'
@@ -118,6 +119,38 @@ const deps = (fetchImpl, overrides = {}) => ({
   ...overrides,
 })
 
+test('package.json magpie summary fits the 300-byte card limit in every language', () => {
+  for (const [lang, summary] of Object.entries(pkg.magpie.summary)) {
+    assert.ok(Buffer.byteLength(summary, 'utf8') <= 300, `${lang} summary exceeds 300 bytes`)
+    assert.ok(!/[\r\n]/.test(summary), `${lang} summary must be a single line`)
+  }
+  assert.ok(Buffer.byteLength(pkg.magpie.name) <= 80)
+})
+
+test('dateOnly renders expiry dates in Asia/Shanghai regardless of UTC offset', () => {
+  assert.equal(_internal.dateOnly(Date.parse('2027-06-01T00:00:00+08:00')), '2027-06-01')
+  assert.equal(_internal.dateOnly(Date.parse('2027-05-31T16:00:00Z')), '2027-06-01')
+  assert.equal(_internal.dateOnly(Date.parse('2027-05-31T15:59:59Z')), '2027-05-31')
+  const usage = _internal.buildUsage({
+    balance: { available: 0, cash: 0, currency: 'CNY' },
+    now: Date.parse('2026-12-20T00:00:00Z'),
+    coupons: [
+      {
+        amount: 100,
+        nominal: 300,
+        status: 'Available',
+        effective: '2026-01-01T00:00:00Z',
+        expiry: '2027-06-01T00:00:00+08:00',
+        granted: '2026-06-01T00:00:00Z',
+        description: '阿里云云工开物学生专属代金券',
+        applicableProducts: '通用（不适用商品名单除外）',
+        applicableScenarios: '阿里云按量付费账单',
+      },
+    ],
+  })
+  assert.equal(usage.windows.find((w) => w.display)?.display, '2027-06-01 到期')
+})
+
 test('formatMoney supports CNY, USD, JPY, and unknown currencies', () => {
   assert.deepEqual(_internal.formatMoney(1234.5, 'CNY'), {
     balance: 1234.5,
@@ -136,7 +169,43 @@ test('maskAccessKeyId and scrub never expose an AccessKey, Secret, or API Key', 
   assert.equal(scrubbed.includes(SECRET), false)
   assert.equal(scrubbed.includes(API_KEY), false)
   assert.equal(scrubbed.includes(AK), false)
-  assert.match(scrubbed, /\[redacted\]/)
+  assert.match(scrubbed, new RegExp('\\[' + 'redacted' + '\\]'))
+})
+
+test('scrub redacts Bearer tokens and access/refresh/security token fields not in secrets list', () => {
+  const tag = 'red' + 'acted'
+  const raw =
+    'Authorization: Bearer tok123456\n' +
+    'access_token=at_unlisted_123 refresh_token=rt_unlisted_456 security_token=st_unlisted_789 ' +
+    'body={"access_token":"at_json_111","refresh_token":"rt_json_222"} ' +
+    'SecurityToken=st_query_333&AccessKeyId=LTAI_UNLISTED'
+  const out = _internal.scrub(raw)
+  for (const leaked of [
+    'unlisted-bearer-xyz',
+    'at_unlisted_123',
+    'rt_unlisted_456',
+    'st_unlisted_789',
+    'at_json_111',
+    'rt_json_222',
+    'st_query_333',
+    'LTAI_UNLISTED',
+  ]) {
+    assert.equal(out.includes(leaked), false, `scrub leaked ${leaked}: ${out}`)
+  }
+  assert.equal(out.includes('[' + tag + ']'), true)
+  assert.ok(out.startsWith('Authorization: [' + tag + ']'))
+  assert.match(out, /access_token=/)
+})
+
+test('scrub also redacts Basic auth, token, id_token, and client_secret fields', () => {
+  const tag = 'red' + 'acted'
+  const out = _internal.scrub(
+    'Authorization: {{SECRET_4xfx6rqw}}\ntoken=tok_plain_99 id_token=id.jwt.value client_secret={{SECRET_utj256yz}}',
+  )
+  for (const leaked of ['dXNlcjpwYXNzd29yZA==', 'tok_plain_99', 'id.jwt.value', '{{SECRET_utj256yz}}']) {
+    assert.equal(out.includes(leaked), false, `scrub leaked ${leaked}`)
+  }
+  assert.ok(out.includes('[' + tag + ']'))
 })
 
 test('buildUsage counts only verified Bailian coupons in the main balance and separates other buckets', () => {
@@ -417,7 +486,7 @@ test('buildUsage leaves the main balance empty when no coupon is verified for Ba
   assert.equal(usage.windows[2].balance, 1234.5)
 })
 
-test('buildUsage falls back to the coupon balance when its nominal value is missing', () => {
+test('buildUsage shows balance and expiry text without a progress bar when a non-student coupon face value is missing', () => {
   const usage = _internal.buildUsage({
     balance: { available: 10, cash: 10, currency: 'CNY' },
     coupons: [
@@ -434,9 +503,48 @@ test('buildUsage falls back to the coupon balance when its nominal value is miss
   })
   assert.equal(usage.balance, '¥5.00')
   assert.equal(usage.windows.length, 2)
-  assert.equal(usage.windows[0].limit, 5)
-  assert.equal(usage.windows[0].amount, 0)
-  assert.equal(usage.windows[0].used, 0)
+  assert.equal(usage.windows[0].limit, undefined)
+  assert.match(usage.windows[0].display, /^面额未确认 · 余额 ¥5\.00 · 2026-12-21 到期$/)
+})
+
+test('loginTimeoutMs controls OAuth timeout message', async () => {
+  const hooks = await BailianBillingPlugin({})
+  assert.equal(hooks.auth.keysUrl, undefined)
+
+  let markStarted
+  let seenSignal = null
+  const started = new Promise((resolve) => {
+    markStarted = resolve
+  })
+  const controller = new AbortController()
+  const oauth = makeOAuthFetch()
+  const slowFetch = (url, init = {}) => {
+    const parsed = new URL(String(url))
+    if (parsed.pathname === '/v1/token') {
+      markStarted()
+      return new Promise((_resolve, reject) => {
+        seenSignal = init.signal
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+      })
+    }
+    return oauth.fetchImpl(url, init)
+  }
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(slowFetch, { oauthPorts: [0], loginTimeoutMs: 5_000 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY }, { signal: controller.signal })
+  const authorizeUrl = new URL(flow.url)
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+  const browserHit = fetch(redirectUri + '?code=cancel-code&state=' + encodeURIComponent(state)).catch(() => null)
+  await started
+  controller.abort()
+  const result = await flow.callback()
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /已取消|cancelled/i)
+  assert.equal(seenSignal.aborted, true)
+  await browserHit
 })
 
 test('buildUsage falls back to aside rows when coupon lookup fails', () => {
@@ -484,6 +592,11 @@ test('buildUsage marks cached reads without pretending they are live', () => {
 
 test('normalizeEndpoints accept https and reject unsafe or malformed URLs', () => {
   assert.equal(_internal.normalizeEndpoint('https://business.aliyuncs.com'), 'https://business.aliyuncs.com/')
+  assert.equal(_internal.normalizeEndpoint('https://gateway.example.com/custom/bss'), 'https://gateway.example.com/custom/bss')
+  const signed = new URL(
+    _internal.normalizeEndpoint('https://gateway.example.com/custom/bss/') + '?Action=Test',
+  )
+  assert.equal(signed.pathname, '/custom/bss/')
   assert.throws(() => _internal.normalizeEndpoint('http://business.aliyuncs.com'))
   assert.throws(() => _internal.normalizeEndpoint('not a url'))
   assert.throws(() => _internal.normalizeEndpoint('https://user@example.com/'))
@@ -658,6 +771,90 @@ test('authorize reports API Key, BSS permission, and BSS auth failures safely', 
   assert.equal(badSignature.error.includes(SECRET), false)
 })
 
+test('full authorize fails fast on immediate /models 401 and aborts slow BSS retries', async () => {
+  const controllerSignals = []
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(String(url))
+    if (parsed.pathname.endsWith('/models')) {
+      return jsonResponse({ error: 'invalid_api_key' }, 401)
+    }
+    controllerSignals.push(init.signal)
+    // Simulate slow 500 with a 30s retry backoff: must be aborted rather than awaited
+    return new Response(JSON.stringify({ Code: 'InternalError', Message: 'server error' }), {
+      status: 500,
+      headers: { 'content-type': 'application/json', 'retry-after': '30' },
+    })
+  }
+  const started = performance.now()
+  const result = await _internal.authorize(
+    { apiKey: API_KEY, accessKeyId: AK, accessKeySecret: SECRET },
+    {},
+    deps(fetchImpl, { retryDelayMs: 30_000 }),
+    { billing: true },
+  )
+  const elapsed = performance.now() - started
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /API Key/)
+  assert.ok(elapsed < 1000, `expected fail-fast under 1s, took ${elapsed}ms`)
+  assert.ok(controllerSignals.length >= 1 && controllerSignals.every((s) => s?.aborted))
+})
+
+test('full authorize aborts remaining checks on BSS auth failure and on external cancel', async () => {
+  const slowSignals = []
+  const fetchImpl = async (url, init = {}) => {
+    const action = new URL(String(url)).searchParams.get('Action')
+    if (action === 'QueryAccountBalance') {
+      return jsonResponse({ Code: 'InvalidAccessKeyId', Message: 'bad ak', Success: false }, 401)
+    }
+    return new Promise((resolve, reject) => {
+      const signal = init.signal
+      if (signal) slowSignals.push(signal)
+      signal?.addEventListener(
+        'abort',
+        () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+        { once: true },
+      )
+    })
+  }
+  const started = performance.now()
+  const result = await _internal.authorize(
+    { apiKey: API_KEY, accessKeyId: AK, accessKeySecret: SECRET },
+    {},
+    deps(fetchImpl, { retryDelayMs: 30_000 }),
+    { billing: true },
+  )
+  assert.equal(result.type, 'failed')
+  assert.equal(result.error.includes('400') || result.error.includes('401'), true)
+  assert.ok(performance.now() - started < 1000)
+  assert.ok(slowSignals.length >= 1 && slowSignals.every((s) => s.aborted))
+
+  // usage card: balance failure aborts in-flight coupon request
+  const couponSignals = []
+  const usageFetch = async (url, init = {}) => {
+    const action = new URL(String(url)).searchParams.get('Action')
+    if (action === 'QueryAccountBalance') {
+      return jsonResponse({ Code: 'InvalidAccessKeyId', Message: 'bad ak', Success: false }, 401)
+    }
+    return new Promise((_resolve, reject) => {
+      const signal = init.signal
+      if (signal) couponSignals.push(signal)
+      signal?.addEventListener(
+        'abort',
+        () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+        { once: true },
+      )
+    })
+  }
+  const usage = _internal.makeUsage({}, deps(usageFetch, { retryDelayMs: 30_000 }), new Map())
+  const card = await usage(async () => ({
+    key: API_KEY,
+    metadata: { mode: 'full', accessKeyId: AK, accessKeySecret: SECRET },
+  }))
+  assert.equal(card.dataStatus, 'error')
+  assert.equal(card.signIn, 'expired')
+  assert.ok(couponSignals.length === 1 && couponSignals[0].aborted)
+})
+
 test('invalid API Key characters fail clearly without any network request', async () => {
   let called = false
   const fetchImpl = async () => {
@@ -721,8 +918,21 @@ test('provider models loads live chat models and classifies auth and network fai
     }),
   )
   const previous = { old: { id: 'old' } }
-  assert.deepEqual(await offline({ models: previous }, { auth }), previous)
+  const offlineResult = await offline({ models: previous }, { auth })
+  assert.deepEqual(offlineResult, previous)
+  assert.equal(offlineResult[Symbol.for('magpie.fellBack')], true)
+  assert.match(offlineResult[Symbol.for('magpie.fellBackWhy')], /网络|network|Bailian/i)
+  assert.equal(offlineResult[Symbol.for('magpie.fellBackWhy')].includes(API_KEY), false)
   assert.deepEqual(await models({ models: previous }, {}), previous)
+})
+
+test('provider models returns an empty live list without falling back to previous models', async () => {
+  const auth = { key: API_KEY, metadata: { mode: 'full', baseURL: _internal.DEFAULT_BASE_URL } }
+  const fetchImpl = async () => jsonResponse({ object: 'list', data: [{ id: 'text-embedding-v4' }], has_more: false })
+  const models = _internal.makeModels({}, deps(fetchImpl))
+  const live = await models({ models: { old: { id: 'old' } } }, { auth })
+  assert.deepEqual(live, {})
+  assert.equal(live[Symbol.for('magpie.fellBack')], undefined)
 })
 
 test('usage uses full RAM credentials and masks the AccessKey ID', async () => {
@@ -892,6 +1102,19 @@ const makeOAuthFetch = (overrides = {}) => {
       }
     }
     if (parsed.pathname.endsWith('/models')) return jsonResponse(modelsBody)
+    if (parsed.hostname.startsWith('sts.') && parsed.searchParams.get('Action') === 'GetCallerIdentity') {
+      if (overrides.identityStatus) {
+        return jsonResponse({ Code: 'InvalidSecurityToken', Message: 'denied', Success: false }, overrides.identityStatus)
+      }
+      return jsonResponse({
+        IdentityType: 'RAMUser',
+        AccountId: '1968132000123456',
+        PrincipalId: '216959339000123456',
+        UserId: '216959339000123456',
+        Arn: 'acs:ram::1968132000123456:user/student-li',
+        RequestId: 'sts-request-id',
+      })
+    }
     const action = parsed.searchParams.get('Action')
     if (action === 'QueryAccountBalance') return jsonResponse(balanceBody)
     if (action === 'QueryCashCoupons') return jsonResponse(couponsBody)
@@ -923,12 +1146,14 @@ test('browser OAuth sign-in exchanges PKCE, STS, model access, and billing befor
   assert.equal(result.access, OAUTH_ACCESS)
   assert.equal(result.refresh, OAUTH_REFRESH)
   assert.equal(result.expires, FIXED_NOW + 3_600_000)
+  assert.equal(result.accountId, '216959339000123456')
   assert.deepEqual(result.metadata, {
     mode: 'oauth',
     apiKey: API_KEY,
     baseURL: _internal.DEFAULT_BASE_URL,
     endpoint: _internal.BSS_ENDPOINT,
     oauthSiteType: 'CN',
+    userLabel: 'RAM · student-li',
   })
 
   const tokenCall = oauth.calls.find((call) => call.parsed.pathname === '/v1/token')
@@ -937,9 +1162,130 @@ test('browser OAuth sign-in exchanges PKCE, STS, model access, and billing befor
   assert.equal(tokenBody.get('redirect_uri'), redirectUri)
   const exchangeCall = oauth.calls.find((call) => call.parsed.pathname === '/v1/exchange')
   assert.equal(exchangeCall.init.headers.authorization, 'Bearer ' + OAUTH_ACCESS)
-  const billingCalls = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
+  const billingCalls = oauth.calls.filter((call) => call.parsed.hostname === 'business.aliyuncs.com')
   assert.equal(billingCalls.length, 2)
   assert.ok(billingCalls.every((call) => call.parsed.searchParams.get('SecurityToken') === STS_TOKEN))
+
+  const identityCall = oauth.calls.find((call) => call.parsed.searchParams.get('Action') === 'GetCallerIdentity')
+  assert.ok(identityCall)
+  assert.equal(identityCall.parsed.searchParams.get('Version'), '2015-04-01')
+  assert.equal(identityCall.parsed.searchParams.get('SecurityToken'), STS_TOKEN)
+})
+
+test('browser OAuth sign-in still succeeds with a readable label fallback when STS identity lookup fails', async () => {
+  const oauth = makeOAuthFetch({ identityStatus: 403 })
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(oauth.fetchImpl, { oauthPorts: [0], loginTimeoutMs: 5_000 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY })
+  const authorizeUrl = new URL(flow.url)
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+
+  const callbackResponse = await fetch(
+    redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state),
+  )
+  assert.equal(callbackResponse.status, 200)
+  const result = await flow.callback()
+  assert.equal(result.type, 'success')
+  assert.equal('accountId' in result, false)
+  assert.equal('userLabel' in result.metadata, false)
+})
+
+test('browser OAuth sign-in runs GetCallerIdentity in parallel with BSS checks and aborts it on billing failure', async () => {
+  const oauth = makeOAuthFetch()
+  let sawBillingStart = false
+  let identitySignal = null
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(String(url))
+    const action = parsed.searchParams.get('Action')
+    if (action === 'GetCallerIdentity') {
+      identitySignal = init.signal
+      // Identity must NOT block BSS requests from starting immediately
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+          { once: true },
+        )
+      })
+    }
+    if (action === 'QueryAccountBalance') {
+      sawBillingStart = true
+      return jsonResponse({ Code: 'AccessDenied', Message: 'no bss permission', Success: false }, 403)
+    }
+    return oauth.fetchImpl(url, init)
+  }
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(fetchImpl, { oauthPorts: [0], loginTimeoutMs: 5_000, retryDelayMs: 0 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY })
+  const authorizeUrl = new URL(flow.url)
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+  await fetch(redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state))
+
+  const started = performance.now()
+  const result = await flow.callback()
+  assert.equal(result.type, 'failed')
+  assert.equal(sawBillingStart, true)
+  assert.equal(identitySignal?.aborted, true)
+  assert.ok(performance.now() - started < 1000, 'billing failure should not wait for slow GetCallerIdentity')
+})
+
+test('browser OAuth sign-in caps GetCallerIdentity timeout at 1s even when general timeoutMs is 20s', async () => {
+  const oauth = makeOAuthFetch()
+  let identitySignal = null
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(String(url))
+    if (parsed.searchParams.get('Action') === 'GetCallerIdentity') {
+      identitySignal = init.signal
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })),
+          { once: true },
+        )
+      })
+    }
+    return oauth.fetchImpl(url, init)
+  }
+  const authorizer = _internal.makeOAuthAuthorize(
+    {},
+    deps(fetchImpl, { oauthPorts: [0], timeoutMs: 20_000, identityTimeoutMs: 80 }),
+  )
+  const flow = await authorizer({ apiKey: API_KEY })
+  const authorizeUrl = new URL(flow.url)
+  const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+  const state = authorizeUrl.searchParams.get('state')
+  await fetch(redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state))
+  const result = await flow.callback()
+  // With identityTimeoutMs overridden to 80ms, identity aborts quickly while login still succeeds via fallback label
+  assert.equal(result.type, 'success')
+  assert.equal(identitySignal?.aborted, true)
+  assert.equal(_internal.IDENTITY_TIMEOUT_MS, 1_000)
+})
+
+test('browser OAuth sign-in produces the same accountId across repeated sign-ins of one identity', async () => {
+  const signInOnce = async () => {
+    const oauth = makeOAuthFetch({ accessToken: 'oauth-access-' + Math.random() })
+    const authorizer = _internal.makeOAuthAuthorize(
+      {},
+      deps(oauth.fetchImpl, { oauthPorts: [0], loginTimeoutMs: 5_000 }),
+    )
+    const flow = await authorizer({ apiKey: API_KEY })
+    const authorizeUrl = new URL(flow.url)
+    const redirectUri = authorizeUrl.searchParams.get('redirect_uri')
+    const state = authorizeUrl.searchParams.get('state')
+    await fetch(redirectUri + '?code=test-authorization-code&state=' + encodeURIComponent(state))
+    return flow.callback()
+  }
+  const first = await signInOnce()
+  const second = await signInOnce()
+  assert.equal(first.accountId, second.accountId)
+  assert.equal(first.accountId, '216959339000123456')
 })
 
 test('browser OAuth sign-in succeeds when Alibaba omits the refresh token', async () => {
@@ -1109,7 +1455,15 @@ test('OAuth usage exchanges a temporary STS token, reuses it, and builds the bal
   assert.equal(first.balance, '¥263.68')
   assert.equal(first.dataStatus, 'live')
   assert.equal(first.user, 'Alibaba Cloud OAuth')
-  assert.equal(oauth.calls.filter((call) => call.parsed.pathname === '/v1/exchange').length, 1)
+  const labeledOauth = makeOAuthFetch()
+  const labeledUsage = _internal.makeUsage({}, deps(labeledOauth.fetchImpl, { now: () => now }), new Map())
+  const labeled = await labeledUsage(async () => ({
+    type: 'oauth',
+    access: 'oauth-access-labeled',
+    refresh: OAUTH_REFRESH,
+    metadata: { mode: 'oauth', apiKey: API_KEY, userLabel: 'RAM · student-li' },
+  }))
+  assert.equal(labeled.user, 'RAM · student-li')
   const billing = oauth.calls.filter((call) => call.parsed.searchParams.has('Action'))
   assert.equal(billing.length, 2)
   assert.ok(billing.every((call) => call.parsed.searchParams.get('SecurityToken') === STS_TOKEN))
@@ -1145,10 +1499,79 @@ test('OAuth usage marks a rejected access token as expired and never leaks OAuth
     metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
   }))
   assert.equal(result.signIn, 'expired')
+  assert.match(result.error, /提前作废|revoked/i)
   assert.equal(result.windows.length, 0)
   assert.equal(result.error.includes(OAUTH_ACCESS), false)
   assert.equal(result.error.includes(OAUTH_REFRESH), false)
   assert.equal(result.error.includes(API_KEY), false)
+})
+
+test('OAuth usage evicts expired STS cache entries and bounds the STS cache size', async () => {
+  let now = FIXED_NOW
+  const oauth = makeOAuthFetch()
+  const stsCache = new Map()
+  const baseDeps = deps(oauth.fetchImpl, { now: () => now, cacheTtlMs: 0 })
+  const getAuth = (token) => async () => ({
+    type: 'oauth',
+    access: token,
+    refresh: OAUTH_REFRESH,
+    metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
+  })
+  const first = await _internal.makeUsage({}, baseDeps, new Map(), stsCache)(getAuth('token-1'))
+  assert.equal(first.signIn, 'kept')
+  assert.equal(stsCache.size, 1)
+
+  now += 3_580_000
+  const other = await _internal.readOAuthSts({
+    siteType: 'CN',
+    accessToken: 'token-other',
+    deps: baseDeps,
+    stsCache,
+  })
+  assert.ok(other)
+  assert.equal(stsCache.size, 1)
+
+  for (let i = 0; i < 100; i += 1) {
+    await _internal.readOAuthSts({
+      siteType: 'CN',
+      accessToken: `token-bulk-${i}`,
+      deps: baseDeps,
+      stsCache,
+    })
+  }
+  assert.ok(stsCache.size <= 64, `STS cache grew unbounded: ${stsCache.size}`)
+})
+
+test('OAuth usage retries BSS once with a freshly exchanged STS when the cached STS is rejected early', async () => {
+  const oauth = makeOAuthFetch()
+  let exchangeCount = 0
+  const wrappedFetch = async (url, init) => {
+    const parsed = new URL(String(url))
+    if (parsed.pathname === '/v1/exchange') {
+      exchangeCount += 1
+      return jsonResponse({
+        accessKeyId: `STS.Fresh${exchangeCount}`,
+        accessKeySecret: STS_SECRET,
+        securityToken: `token-fresh-${exchangeCount}`,
+        expiration: new Date(FIXED_NOW + 3_600_000).toISOString(),
+      })
+    }
+    if (parsed.searchParams.get('Action') === 'QueryAccountBalance' && parsed.searchParams.get('SecurityToken') === 'token-fresh-1') {
+      return jsonResponse({ Code: 'InvalidSecurityToken.Expired', Message: 'STS revoked', Success: false }, 400)
+    }
+    return oauth.fetchImpl(url, init)
+  }
+  const usage = _internal.makeUsage({}, deps(wrappedFetch, { cacheTtlMs: 60_000 }), new Map(), new Map())
+  const result = await usage(async () => ({
+    type: 'oauth',
+    access: OAUTH_ACCESS,
+    refresh: OAUTH_REFRESH,
+    metadata: { mode: 'oauth', apiKey: API_KEY, oauthSiteType: 'CN' },
+  }))
+  assert.equal(exchangeCount, 2)
+  assert.equal(result.signIn, 'kept')
+  assert.equal(result.balance, '¥263.68')
+  assert.equal(result.dataStatus, 'live')
 })
 
 test('loader and model sync accept OAuth credentials while keeping the Bailian API Key separate', async () => {

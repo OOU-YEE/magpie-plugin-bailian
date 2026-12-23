@@ -19,6 +19,7 @@ export const OAUTH_SITES = Object.freeze({
 export const OAUTH_CALLBACK_PORTS = Object.freeze([12345, 12346, 12347, 12348, 12349])
 
 const DEFAULT_TIMEOUT_MS = 20_000
+const MAX_BODY = 1 << 20
 const DEFAULT_LOGIN_TIMEOUT_MS = 300_000
 const MAX_ERROR_TEXT = 400
 
@@ -125,6 +126,18 @@ const timeoutSignal = (ms) => {
   return { signal: controller.signal, dispose: () => clearTimeout(timer) }
 }
 
+const combineSignals = (a, b) => {
+  if (!b) return a
+  if (a.aborted) return a
+  if (b.aborted) return b
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return AbortSignal.any([a, b])
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  a.addEventListener('abort', onAbort, { once: true })
+  b.addEventListener('abort', onAbort, { once: true })
+  return controller.signal
+}
+
 const errorBody = (body) => {
   if (!isPlainObject(body)) return {}
   return {
@@ -141,11 +154,62 @@ const classifyStatus = (status, body) => {
   return 'invalid'
 }
 
+const readBodyText = async (response, maxBytes, abort, stage) => {
+  const tooLarge = () =>
+    new OAuthError(`Alibaba Cloud OAuth ${stage} response exceeded size limit`, {
+      kind: 'invalid',
+      stage,
+      oauthCode: 'BodyTooLarge',
+      retryable: false,
+    })
+  const headers = response && response.headers
+  const lengthHeader = headers && typeof headers.get === 'function' ? headers.get('content-length') : null
+  if (lengthHeader !== null && lengthHeader !== '') {
+    const declared = Number(lengthHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      abort()
+      try { await response.body?.cancel?.() } catch {}
+      throw tooLarge()
+    }
+  }
+  const body = response && response.body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value && value.byteLength) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            abort()
+            try { await reader.cancel() } catch {}
+            throw tooLarge()
+          }
+          chunks.push(Buffer.from(value.buffer || value, value.byteOffset || 0, value.byteLength))
+        }
+      }
+    } finally {
+      try { reader.releaseLock() } catch {}
+    }
+    return Buffer.concat(chunks, total).toString('utf8')
+  }
+  const raw = await response.text()
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    abort()
+    throw tooLarge()
+  }
+  return raw
+}
+
 const requestJson = async ({
   url,
   init = {},
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal,
   stage,
 }) => {
   if (typeof fetchImpl !== 'function') {
@@ -154,10 +218,24 @@ const requestJson = async ({
   const timeout = timeoutSignal(timeoutMs)
   let response
   let raw = ''
+  const signalCombined = combineSignals(timeout.signal, signal)
+  const localAbort = new AbortController()
   try {
-    response = await fetchImpl(url, { ...init, signal: timeout.signal })
-    raw = await response.text()
+    response = await fetchImpl(url, {
+      ...init,
+      signal: combineSignals(signalCombined, localAbort.signal),
+    })
+    raw = await readBodyText(response, MAX_BODY, () => localAbort.abort(), stage)
   } catch (error) {
+    if (error instanceof OAuthError) throw error
+    if (signal && signal.aborted) {
+      throw new OAuthError('Alibaba Cloud OAuth request was cancelled', {
+        kind: 'local',
+        stage,
+        oauthCode: 'Aborted',
+        retryable: false,
+      })
+    }
     throw new OAuthError('Alibaba Cloud OAuth request failed', {
       kind: 'network',
       stage,
@@ -236,6 +314,7 @@ export const exchangeAuthorizationCode = async ({
   redirectUri,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal,
   now = Date.now(),
   userAgent = 'magpie-plugin-bailian',
 } = {}) => {
@@ -260,6 +339,7 @@ export const exchangeAuthorizationCode = async ({
     }),
     fetchImpl,
     timeoutMs,
+    signal,
     stage: 'token',
   })
   return parseTokens(body, now, 'token')
@@ -301,6 +381,7 @@ export const exchangeOAuthForSts = async ({
   accessToken,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal,
   userAgent = 'magpie-plugin-bailian',
 } = {}) => {
   const site = OAUTH_SITES[normalizeOAuthSite(siteType)]
@@ -325,6 +406,7 @@ export const exchangeOAuthForSts = async ({
     },
     fetchImpl,
     timeoutMs,
+    signal,
     stage: 'exchange',
   })
   const accessKeyId = text(readField(body, 'accessKeyId'))
@@ -429,6 +511,7 @@ export const startOAuthCallback = async ({
   const expectedState = text(state)
   if (!expectedState) throw new TypeError('state is required')
 
+  const abortController = new AbortController()
   let server = null
   let redirectUri = ''
   let settled = false
@@ -440,15 +523,17 @@ export const startOAuthCallback = async ({
     settleResult = resolve
   })
 
-  const finish = (value) => {
+  const finish = (value, { graceful = false } = {}) => {
     if (settled) return
     settled = true
+    abortController.abort()
     if (timer) clearTimer(timer)
     if (signal && abortListener) signal.removeEventListener('abort', abortListener)
     if (server) {
       const closing = server
-      const later = setTimer(() => closing.close(), 20)
-      if (later && typeof later.unref === 'function') later.unref()
+      try { closing.close() } catch {}
+      try { closing.closeIdleConnections?.() } catch {}
+      if (!graceful && typeof closing.closeAllConnections === 'function') closing.closeAllConnections()
     }
     settleResult(value)
   }
@@ -487,7 +572,7 @@ export const startOAuthCallback = async ({
       finish({
         type: 'failed',
         error: `${detail}. Start sign-in again. · 阿里云 OAuth 授权未完成，请重新登录。`,
-      })
+      }, { graceful: true })
       return
     }
     const code = text(url.searchParams.get('code'))
@@ -498,14 +583,14 @@ export const startOAuthCallback = async ({
       finish({
         type: 'failed',
         error: detail,
-      })
+      }, { graceful: true })
       return
     }
 
     handling = true
     let outcome
     try {
-      outcome = await complete(code, redirectUri)
+      outcome = await complete(code, redirectUri, abortController.signal)
     } catch (error) {
       outcome = {
         type: 'failed',
@@ -517,7 +602,7 @@ export const startOAuthCallback = async ({
     if (settled) return
     const ok = Boolean(outcome && outcome.type === 'success')
     sendPage(response, ok ? 200 : 400, ok, ok ? '' : bounded(outcome && outcome.error))
-    finish(outcome)
+    finish(outcome, { graceful: true })
   }
 
   for (const port of Array.from(ports || [])) {
@@ -527,7 +612,7 @@ export const startOAuthCallback = async ({
         finish({
           type: 'failed',
           error: 'OAuth sign-in failed while finishing in Magpie. Start sign-in again. · Magpie 完成 OAuth 登录时失败，请重新登录。',
-        })
+        }, { graceful: true })
       })
     })
     try {
@@ -552,6 +637,9 @@ export const startOAuthCallback = async ({
   const address = server.address()
   const actualPort = address && typeof address === 'object' ? address.port : 0
   redirectUri = `http://127.0.0.1:${actualPort}/cli/callback`
+  const timeoutSeconds = Math.max(1, Math.round((Number(timeoutMs) || DEFAULT_LOGIN_TIMEOUT_MS) / 1000))
+  const timeoutLabel = timeoutSeconds % 60 === 0 ? `${timeoutSeconds / 60} 分钟` : `${timeoutSeconds} 秒`
+  const timeoutLabelEn = timeoutSeconds % 60 === 0 ? `${timeoutSeconds / 60} minute${timeoutSeconds === 60 ? '' : 's'}` : `${timeoutSeconds} seconds`
   server.on('error', () => {
     finish({
       type: 'failed',
@@ -561,7 +649,7 @@ export const startOAuthCallback = async ({
   timer = setTimer(() => {
     finish({
       type: 'failed',
-      error: 'Alibaba Cloud OAuth sign-in timed out after 5 minutes. Try again. · 阿里云 OAuth 登录等待超过 5 分钟，请重试。',
+      error: `Alibaba Cloud OAuth sign-in timed out after ${timeoutLabelEn}. Try again. · 阿里云 OAuth 登录等待超过 ${timeoutLabel}，请重试。`,
     })
   }, timeoutMs)
   if (timer && typeof timer.unref === 'function') timer.unref()

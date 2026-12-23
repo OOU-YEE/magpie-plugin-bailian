@@ -6,9 +6,15 @@ import { COUPON_RULES } from './coupon-rules.mjs'
 
 export const BSS_ENDPOINT = 'https://business.aliyuncs.com/'
 export const BSS_VERSION = '2017-12-14'
+export const STS_ENDPOINTS = Object.freeze({
+  CN: 'https://sts.aliyuncs.com/',
+  INTL: 'https://sts.ap-southeast-1.aliyuncs.com/',
+})
+const STS_VERSION = '2015-04-01'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 const DEFAULT_RETRY_DELAY_MS = 250
+const MAX_RETRY_AFTER_MS = 30_000
 const MAX_BODY = 1 << 20
 
 const AUTH_CODES = new Set([
@@ -121,12 +127,13 @@ export const buildSignedUrl = ({
   accessKeySecret,
   securityToken,
   endpoint = BSS_ENDPOINT,
+  version = BSS_VERSION,
   now = Date.now(),
   nonce = randomUUID().replace(/-/g, ''),
 }) => {
   const query = {
     Action: required(action, 'action'),
-    Version: BSS_VERSION,
+    Version: version,
     Format: 'JSON',
     AccessKeyId: required(accessKeyId, 'accessKeyId'),
     SignatureMethod: 'HMAC-SHA1',
@@ -164,10 +171,49 @@ const isSuccessBody = (status, body) => {
   if (body.Success === false) return false
   const code = text(body.Code)
   if (code) return code === '200' || /^success(?:ful)?!?$/i.test(code)
-  return body.Success === true || isPlainObject(body.Data)
+  return body.Success === true || isPlainObject(body.Data) || Boolean(text(body.Arn) && text(body.AccountId))
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (!signal) {
+      setTimeout(resolve, ms)
+      return
+    }
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+
+const cancelledError = () =>
+  new BssError('Alibaba Cloud BSS request was cancelled', {
+    kind: 'network',
+    code: 'Aborted',
+    retryable: false,
+  })
+
+const retryAfterMs = (response, fallbackMs, nowMs = Date.now()) => {
+  const headers = response && response.headers
+  const raw = headers && typeof headers.get === 'function' ? headers.get('retry-after') : null
+  if (!raw) return fallbackMs
+  const value = String(raw).trim()
+  if (/^\d+$/.test(value)) {
+    return Math.min(MAX_RETRY_AFTER_MS, Number(value) * 1000)
+  }
+  const date = Date.parse(value)
+  if (Number.isFinite(date)) {
+    return Math.max(0, Math.min(MAX_RETRY_AFTER_MS, date - nowMs))
+  }
+  return fallbackMs
+}
 
 const timeoutSignal = (ms) => {
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
@@ -178,6 +224,73 @@ const timeoutSignal = (ms) => {
   return { signal: controller.signal, dispose: () => clearTimeout(timer) }
 }
 
+const combineSignals = (a, b) => {
+  if (!b) return a
+  if (a.aborted) return a
+  if (b.aborted) return b
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return AbortSignal.any([a, b])
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  a.addEventListener('abort', onAbort, { once: true })
+  b.addEventListener('abort', onAbort, { once: true })
+  return controller.signal
+}
+
+const readBodyText = async (response, maxBytes, abort) => {
+  const headers = response && response.headers
+  const lengthHeader = headers && typeof headers.get === 'function' ? headers.get('content-length') : null
+  if (lengthHeader !== null && lengthHeader !== '') {
+    const declared = Number(lengthHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      abort()
+      try { await response.body?.cancel?.() } catch {}
+      throw new BssError('Alibaba Cloud BSS response exceeded size limit', {
+        kind: 'invalid',
+        code: 'BodyTooLarge',
+        retryable: false,
+      })
+    }
+  }
+  const body = response && response.body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value && value.byteLength) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            abort()
+            try { await reader.cancel() } catch {}
+            throw new BssError('Alibaba Cloud BSS response exceeded size limit', {
+              kind: 'invalid',
+              code: 'BodyTooLarge',
+              retryable: false,
+            })
+          }
+          chunks.push(Buffer.from(value.buffer || value, value.byteOffset || 0, value.byteLength))
+        }
+      }
+    } finally {
+      try { reader.releaseLock() } catch {}
+    }
+    return Buffer.concat(chunks, total).toString('utf8')
+  }
+  const raw = await response.text()
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    abort()
+    throw new BssError('Alibaba Cloud BSS response exceeded size limit', {
+      kind: 'invalid',
+      code: 'BodyTooLarge',
+      retryable: false,
+    })
+  }
+  return raw
+}
+
 export const callBss = async ({
   action,
   params = {},
@@ -185,11 +298,13 @@ export const callBss = async ({
   accessKeySecret,
   securityToken,
   endpoint = BSS_ENDPOINT,
+  version = BSS_VERSION,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal,
   retry = true,
   retryDelayMs = DEFAULT_RETRY_DELAY_MS,
-  now = Date.now(),
+  now,
   nonce,
 }) => {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch is not available')
@@ -197,11 +312,18 @@ export const callBss = async ({
   let lastError = null
   const attempts = retry ? 2 : 1
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (attempt > 0 && retryDelayMs > 0) await sleep(retryDelayMs)
+    if (signal && signal.aborted) throw cancelledError()
+    if (attempt > 0) {
+      const delay = lastError && Number.isFinite(lastError.retryAfterMs) ? lastError.retryAfterMs : retryDelayMs
+      if (delay > 0) await sleep(delay, signal)
+      if (signal && signal.aborted) throw cancelledError()
+    }
     let response = null
     let raw = ''
     let timeout = null
+    const localAbort = new AbortController()
     try {
+      const timestampMs = typeof now === 'function' ? now() : now ?? Date.now()
       const url = buildSignedUrl({
         action,
         params,
@@ -209,14 +331,32 @@ export const callBss = async ({
         accessKeySecret,
         securityToken,
         endpoint,
-        now,
-        nonce,
+        version,
+        now: timestampMs,
+        nonce: attempt === 0 && nonce ? nonce : randomUUID().replace(/-/g, ''),
       })
       timeout = timeoutSignal(timeoutMs)
-      const init = { method: 'GET', headers: { accept: 'application/json' }, signal: timeout.signal }
+      const headers = { accept: 'application/json' }
+      const init = {
+        method: 'GET',
+        headers,
+        signal: combineSignals(combineSignals(timeout.signal, signal), localAbort.signal),
+      }
       response = await fetchImpl(url, init)
-      raw = await response.text()
+      raw = await readBodyText(response, MAX_BODY, () => localAbort.abort())
     } catch (error) {
+      if (error instanceof BssError && error.code === 'BodyTooLarge') {
+        lastError = error
+        break
+      }
+      if (signal && signal.aborted) {
+        lastError = new BssError('Alibaba Cloud BSS request was cancelled', {
+          kind: 'network',
+          code: 'Aborted',
+          retryable: false,
+        })
+        break
+      }
       lastError = new BssError('Alibaba Cloud BSS request failed', {
         kind: 'network',
         code: error && error.name ? error.name : 'NetworkError',
@@ -227,7 +367,7 @@ export const callBss = async ({
       if (timeout && typeof timeout.dispose === 'function') timeout.dispose()
     }
 
-    if (!Number.isFinite(response.status) || raw.length > MAX_BODY) {
+    if (!Number.isFinite(response.status)) {
       lastError = new BssError('Alibaba Cloud BSS returned an invalid response', {
         kind: 'invalid',
         code: 'InvalidResponse',
@@ -254,6 +394,10 @@ export const callBss = async ({
       httpStatus: response.status,
       retryable: info.retryable,
     })
+    if (response.status === 429) {
+      const nowMs = typeof now === 'function' ? now() : now ?? Date.now()
+      lastError.retryAfterMs = retryAfterMs(response, retryDelayMs, nowMs)
+    }
     if (!info.retryable) break
   }
   throw lastError || new BssError('Alibaba Cloud BSS request failed', { kind: 'network', retryable: true })
@@ -518,5 +662,20 @@ export const summarizeCoupons = (coupons, now = Date.now(), rules = COUPON_RULES
 export const queryCashCoupons = async (credentials, options = {}) => {
   const body = await callBss({ ...credentials, ...options, action: 'QueryCashCoupons', params: {} })
   return normalizeCoupons(body)
+}
+
+export const queryCallerIdentity = async (credentials, options = {}) => {
+  const body = await callBss({
+    ...credentials,
+    ...options,
+    action: 'GetCallerIdentity',
+    version: STS_VERSION,
+    params: {},
+    retry: false,
+  })
+  const arn = text(body.Arn)
+  const userId = text(body.UserId) || text(body.PrincipalId) || text(body.AccountId)
+  const accountId = text(body.AccountId)
+  return { userId, accountId, arn }
 }
 
